@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Ring-1 local reference-transaction tripwire (NOT a server boundary).
+# Blocks direct local mutations to refs/heads/main during the 'prepared' phase.
+set -euo pipefail
+
+state="${1:-}"
+if [ "$state" != "prepared" ]; then
+  exit 0
+fi
+
+while read -r old_oid new_oid ref_name; do
+  if [ "$ref_name" = "refs/heads/main" ]; then
+    printf 'LOCAL_MAIN_MUTATION_REFUSED: direct local update to %s blocked (%s -> %s). Open a PR and use Merge Queue.\n' \
+      "$ref_name" "$old_oid" "$new_oid" >&2
+    exit 2
+  fi
+done
+
+exit 0

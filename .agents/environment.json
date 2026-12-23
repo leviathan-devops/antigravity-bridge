@@ -1,0 +1,5 @@
+{
+  "setupScript": "bash -c 'echo antigravity-bridge ready'",
+  "project": "antigravity-bridge",
+  "role": "bridge-guardian"
+}

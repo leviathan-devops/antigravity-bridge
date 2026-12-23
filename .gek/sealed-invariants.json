@@ -1,0 +1,36 @@
+{
+  "$schema": "gek-sealed-invariants-v4",
+  "source": "base-synced-read-only",
+  "invariants": [
+    {
+      "id": "INV-OPSEC-001",
+      "status": "SEALED",
+      "scope": "repo-wide",
+      "statement": "Zero credentials, API keys, private keys, account IDs, or private hostnames may be committed or echoed into public comments or Git Notes."
+    },
+    {
+      "id": "INV-POLICY-002",
+      "status": "SEALED",
+      "scope": ".github/**,.gek/**,THREAT-MODEL.md,BRIDGE_GUARDIAN_CHARTER.md",
+      "statement": "Governance policies and threat models are loaded solely from origin/main base and require CODEOWNERS approval to modify."
+    },
+    {
+      "id": "INV-JSON-003",
+      "status": "SEALED",
+      "scope": ".gek/**,ledger/**,refs/notes/jesl-verdict",
+      "statement": "Machine policy and JESL verdict artifacts must be pure RFC 8259 JSON with zero duplicate keys, zero NaN/Infinity values, and zero YAML."
+    },
+    {
+      "id": "INV-FAILCLOSED-004",
+      "status": "SEALED",
+      "scope": ".github/workflows/**",
+      "statement": "Enforcement workflows must fail closed with zero advisory modes, zero continue-on-error overrides, and 100 percent 40-hex SHA-pinned actions."
+    },
+    {
+      "id": "INV-SYMLINK-005",
+      "status": "SEALED",
+      "scope": "repo-wide",
+      "statement": "Tracked mode 120000 symlinks escaping the repository root are prohibited."
+    }
+  ]
+}

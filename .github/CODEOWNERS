@@ -1,0 +1,8 @@
+# Governance paths locked to repository owner (requires CODEOWNERS review on main)
+/.github/** @leviathan-devops
+/.gek/** @leviathan-devops
+/THREAT-MODEL.md @leviathan-devops
+/BRIDGE_GUARDIAN_CHARTER.md @leviathan-devops
+/ANCHOR_MANIFEST.json @leviathan-devops
+/hooks/** @leviathan-devops
+/rulesets/** @leviathan-devops

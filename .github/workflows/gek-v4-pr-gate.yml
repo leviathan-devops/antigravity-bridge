@@ -1,0 +1,19 @@
+name: GEK V4 PR Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  gek-v4:
+    permissions:
+      contents: read
+    uses: leviathan-devops/factory-firmware/.github/workflows/gek-v4-reusable.yml@71c5507e2c3167c6a772de1cc19ca8331affbb6c
+    with:
+      base_ref: main
+      firmware_repo: leviathan-devops/factory-firmware
+      firmware_ref: 71c5507e2c3167c6a772de1cc19ca8331affbb6c

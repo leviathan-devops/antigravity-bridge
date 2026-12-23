@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Ring-1 local pre-commit tripwire (<=30ms fast-path; NOT a server boundary).
+
+Refuses staged secret paths, deterministic credential formats, YAML in pure-JSON
+machine artifacts (.gek/*, *.jesl.json), and duplicate JSON keys.
+"""
+
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+import subprocess
+import sys
+
+FORBIDDEN_NAME_RE = re.compile(
+    r"(^|/)(\.env(\..+)?|id_rsa|id_ed25519|credentials\.json|.*\.(pem|key|token|p12|pfx|sqlite|sqlite3|db))$",
+    re.IGNORECASE,
+)
+
+# Split literal prefixes so scanners do not false-positive on the hook itself.
+SECRET_PATTERNS = (
+    ("aws-access-key", re.compile(r"\b" + "AK" + r"IA[0-9A-Z]{16}\b")),
+    ("github-token", re.compile(r"\b" + "gh" + r"[pousr]_[A-Za-z0-9_]{36,}\b")),
+    ("github-pat", re.compile(r"\b" + "github_" + r"pat_[A-Za-z0-9_]{22,}\b")),
+    ("google-api-key", re.compile(r"\b" + "AI" + r"za[0-9A-Za-z_-]{35}\b")),
+    ("slack-token", re.compile(r"\b" + "xo" + r"x[baprs]-[0-9A-Za-z-]{10,}\b")),
+    ("private-key-header", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?" + r"PRIVATE KEY-----")),
+)
+
+YAML_FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n")
+
+
+def _refuse(token: str, detail: str) -> int:
+    sys.stderr.write(f"{token}: {detail}\n")
+    return 2
+
+
+def _no_dup_pairs_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+
+def _reject_nan(val: str) -> object:
+    raise ValueError(f"non-RFC8259 JSON constant forbidden: {val}")
+
+
+def main() -> int:
+    res = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z"],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return _refuse("OPSEC_SECRET_STAGED_REFUSED", "failed to inspect staged index")
+
+    paths = [p.decode("utf-8", errors="replace") for p in res.stdout.split(b"\0") if p]
+    if not paths:
+        return 0
+
+    for rel in paths:
+        norm = posixpath.normpath(rel)
+        if FORBIDDEN_NAME_RE.search(norm):
+            return _refuse("OPSEC_SECRET_STAGED_REFUSED", f"forbidden secret/state path staged: {rel}")
+
+        blob = subprocess.run(["git", "show", f":{rel}"], capture_output=True, check=False)
+        if blob.returncode != 0:
+            continue
+        raw = blob.stdout
+        if b"\0" in raw[:4096]:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+
+        for rule_name, pat in SECRET_PATTERNS:
+            if pat.search(text):
+                return _refuse("OPSEC_SECRET_STAGED_REFUSED", f"{rule_name} pattern staged in {rel}")
+
+        is_pure_json_artifact = (
+            rel.startswith(".gek/")
+            or rel.endswith(".jesl.json")
+            or rel == "ANCHOR_MANIFEST.json"
+            or rel.startswith("rulesets/")
+        )
+        if is_pure_json_artifact:
+            if rel.endswith((".yml", ".yaml")) or YAML_FRONTMATTER_RE.match(text):
+                return _refuse("GEK_YAML_FORBIDDEN", f"YAML forbidden in machine artifact: {rel}")
+            if rel.endswith(".json"):
+                try:
+                    json.loads(
+                        text,
+                        object_pairs_hook=_no_dup_pairs_hook,
+                        parse_constant=_reject_nan,
+                    )
+                except ValueError as exc:
+                    return _refuse("GEK_JSON_STRICT_REJECT", f"{rel}: {exc}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,26 @@
+name: GEK V4 Verdict Bus
+
+on:
+  workflow_run:
+    workflows: ["GEK V4 PR Gate"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  verdict-bus:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'pull_request'
+    permissions:
+      contents: write
+      checks: write
+      actions: read
+      id-token: write
+    uses: leviathan-devops/factory-firmware/.github/workflows/gek-v4-verdict-bus.yml@71c5507e2c3167c6a772de1cc19ca8331affbb6c
+    with:
+      edge_url: ${{ vars.GEK_EDGE_URL }}
+      firmware_repo: leviathan-devops/factory-firmware
+      firmware_ref: 71c5507e2c3167c6a772de1cc19ca8331affbb6c
+      pr_workflow_name: "GEK V4 PR Gate"

@@ -1,0 +1,27 @@
+{
+  "name": "branch-namespace",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "~ALL"
+      ],
+      "exclude": [
+        "refs/heads/main"
+      ]
+    }
+  },
+  "rules": [
+    {
+      "type": "branch_name_pattern",
+      "parameters": {
+        "operator": "regex",
+        "pattern": "^(worker|pod|domain|autoresearch|experimental)/[a-z0-9._/-]+$",
+        "negate": false,
+        "name": "Factory branch namespace convention"
+      }
+    }
+  ]
+}

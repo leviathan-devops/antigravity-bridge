@@ -1,0 +1,26 @@
+{
+  "$schema": "anchor-manifest-v1",
+  "repo": "leviathan-devops/antigravity-bridge",
+  "template_name": "antigravity-anchor-template",
+  "template_version": "1.0.0",
+  "domain": "bridge",
+  "owner": "leviathan-devops",
+  "firmware_repo": "leviathan-devops/factory-firmware",
+  "firmware_ref_sha": "71c5507e2c3167c6a772de1cc19ca8331affbb6c",
+  "firmware_note": "Pinned to live public factory-firmware v4.0.0 release commit SHA.",
+  "allowed_payload_types": [
+    "memory",
+    "patch",
+    "artifact",
+    "experiment",
+    "escalation"
+  ],
+  "notes_refs": [
+    "refs/notes/jesl-verdict",
+    "refs/notes/security-audit",
+    "refs/notes/autoresearch"
+  ],
+  "anchor_refs": [
+    "refs/anchor/ledger"
+  ]
+}
