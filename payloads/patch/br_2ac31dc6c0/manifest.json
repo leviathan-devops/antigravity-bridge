@@ -1,0 +1,11 @@
+{
+  "$schema": "agy.bridge-submission.v3",
+  "submission_id": "br_2ac31dc6c0",
+  "from_session": "kraken-tentacle-1",
+  "payload_type": "patch",
+  "target": "",
+  "title": "agent-computer v2.1.0 skybleed visual reflex upgrade (14/14 live dogfood PASS)",
+  "hostname": "devbox",
+  "created_at": "2026-12-27T11:06:01Z",
+  "payload_file": "agent-computer-skybleed-reflex.patch"
+}

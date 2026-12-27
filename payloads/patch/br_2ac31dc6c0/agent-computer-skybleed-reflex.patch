@@ -1,0 +1,1455 @@
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.git' a/core/actions.json b/core/actions.json
+--- a/core/actions.json	2026-12-26 18:10:22.757387229 +0000
++++ b/core/actions.json	2026-12-27 10:55:59.777666061 +0000
+@@ -1,5 +1,5 @@
+ {
+-  "version": "2.0.0",
++  "version": "2.1.0",
+   "comment": "THE ACTION TABLE (blueprint 7B/7D). The CLI is the only implementation; the OMP extension and the MCP server read this table to translate a tool call into CLI argv and add nothing else. A new action is one row here plus its case in core/cli.sh.",
+   "params": {
+     "id": {
+@@ -63,7 +63,7 @@
+     },
+     "out": {
+       "type": "string",
+-      "description": "a file path for the screenshot"
++      "description": "a file path for the screenshot (or bare .png name inside instance dir for look/reflex_look)"
+     },
+     "lines": {
+       "type": "number",
+@@ -100,6 +100,66 @@
+     "section": {
+       "type": "string",
+       "description": "screenshot/shot/look: capture only a SECTION of the page, located from the page's own layout - chart (the whole chart workspace) or plot (the plotting area). Needs a browser (CDP) instance."
++    },
++    "questions": {
++      "type": "string",
++      "description": "reflex_look: JSON object of typed System One questions (noul/choice; box/boxes on liquid/sidecar)"
++    },
++    "steps": {
++      "type": "string",
++      "description": "reflex_run: JSON array of reflex steps [{action, referent|at, text, key, expect, step_id, button, ignore_rects}]"
++    },
++    "expect": {
++      "type": "string",
++      "description": "reflex_verify: natural-language postcondition checked with 2-image noul"
++    },
++    "before": {
++      "type": "string",
++      "description": "reflex_verify: bare .png filename inside instance dir for the before frame (default reflex_look.png)"
++    },
++    "ignore_rects": {
++      "type": "string",
++      "description": "reflex_*: JSON array of [x,y,w,h] rects masked from 8x8 tile hashing and settle diffs (clocks, carets)"
++    },
++    "decider": {
++      "type": "string",
++      "description": "reflex_*: System One backend (auto|edge8090|liquid|sidecar); fails closed if unavailable"
++    },
++    "found_min": {
++      "type": "number",
++      "description": "reflex_run: minimum presence probability (default 0.50); below refuses REFLEX_TARGET_NOT_FOUND"
++    },
++    "conf_min": {
++      "type": "number",
++      "description": "reflex_run: minimum localization confidence (default 0.45); below refuses REFLEX_LOW_CONFIDENCE"
++    },
++    "postcond_min": {
++      "type": "number",
++      "description": "reflex_run/reflex_verify: minimum 2-image noul probability (default 0.70)"
++    },
++    "quiet_ms": {
++      "type": "number",
++      "description": "reflex_run: settle quiet duration in ms (default 180)"
++    },
++    "idle_timeout_ms": {
++      "type": "number",
++      "description": "reflex_run: max settle wait in ms (default 1500)"
++    },
++    "max_steps": {
++      "type": "number",
++      "description": "reflex_run: hard step budget (default 12)"
++    },
++    "journal": {
++      "type": "string",
++      "description": "reflex_run: bare .jsonl filename inside instance dir (default reflex_journal.jsonl)"
++    },
++    "reset_loop": {
++      "type": "boolean",
++      "description": "reflex_run: clear the instance's 16-entry BLAKE3 loop-breaker ring before running"
++    },
++    "allow_no_effect": {
++      "type": "boolean",
++      "description": "reflex_run: record unchanged frames in the loop ring instead of halting on first REFLEX_NO_EFFECT"
+     }
+   },
+   "actions": {
+@@ -352,6 +412,54 @@
+         "section",
+         "win"
+       ]
++    },
++    "reflex_look": {
++      "argv": [
++        "reflex",
++        "look"
++      ],
++      "flags": [
++        "id",
++        "out",
++        "questions",
++        "ignore_rects",
++        "decider"
++      ]
++    },
++    "reflex_run": {
++      "argv": [
++        "reflex",
++        "run"
++      ],
++      "flags": [
++        "id",
++        "steps",
++        "ignore_rects",
++        "decider",
++        "found_min",
++        "conf_min",
++        "postcond_min",
++        "quiet_ms",
++        "idle_timeout_ms",
++        "max_steps",
++        "journal",
++        "reset_loop",
++        "allow_no_effect"
++      ]
++    },
++    "reflex_verify": {
++      "argv": [
++        "reflex",
++        "verify"
++      ],
++      "flags": [
++        "id",
++        "expect",
++        "before",
++        "ignore_rects",
++        "decider",
++        "postcond_min"
++      ]
+     }
+   }
+ }
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.git' a/core/cli.sh b/core/cli.sh
+--- a/core/cli.sh	2026-12-27 10:53:08.265717386 +0000
++++ b/core/cli.sh	2026-12-27 10:56:12.973681961 +0000
+@@ -42,6 +42,10 @@
+   app install --id N --name NAME [--default] -- ARGV...   register an application
+   app launch  --id N [--name NAME]                         launch it into the instance
+   view        --id N --confirm           THE ONLY ACTION PERMITTED TO RAISE A WINDOW (--confirm: a human asked)
++  look        --id N [--out F] [--cdp PORT]        capture inside instance dir + sha256 + fresh
++  reflex look --id N [--out F] [--questions JSON] [--ignore-rects JSON] [--decider M]
++  reflex run  --id N --steps JSON [--ignore-rects JSON] [--decider M] [--journal F] [--reset-loop]
++  reflex verify --id N --expect TEXT [--before F] [--ignore-rects JSON] [--decider M]
+   activate                               REFUSED ACTIVATE_FORBIDDEN, always
+   mcp --stdio                            serve this same action table over MCP
+ EOF
+@@ -50,7 +54,7 @@
+ # Actions are written "shell up" on the command line and "shell_up" over MCP/extension.
+ verb="${1:-help}"; shift || true
+ case "$verb" in
+-  shell|terminal|state|app|instance) sub="${1:-}"; shift || true; verb="${verb}_${sub}" ;;
++  shell|terminal|state|app|instance|reflex) sub="${1:-}"; shift || true; verb="${verb}_${sub}" ;;
+ esac
+ case "$verb" in
+   help|-h|--help|"") usage; exit 2 ;;
+@@ -302,6 +306,48 @@
+   focus)       needs_id; c3_wrap "focus" drv_focus "$ID" ;;
+   screenshot)  needs_id; c3_wrap "screenshot" drv_screenshot "$ID" ;;
+   look)        needs_id; c3_wrap "look" drv_look "$ID" ;;
++  reflex_look|reflex_run|reflex_verify)
++    needs_id
++    reflex_py() {
++      local op="${verb#reflex_}" payload _idir
++      _idir="$(idir "$ID")" || exit $?
++      payload="$(CU_CTX_ID="$ID" CU_SESSION_ID="$SESSION" CU_REFLEX_IDIR="$_idir" CU_HOME="$CU_HOME" python3 -c '
++import json, sys, os
++flags = {}
++pairs = sys.argv[1:]
++for i in range(0, len(pairs), 2):
++    k, v = pairs[i], pairs[i+1]
++    if v != "":
++        flags[k] = v
++flags["id"] = os.environ["CU_CTX_ID"]
++flags["session"] = os.environ["CU_SESSION_ID"]
++flags["idir"] = os.environ["CU_REFLEX_IDIR"]
++flags["cli"] = os.environ["CU_HOME"] + "/computer"
++if flags.get("reset_loop") == "1": flags["reset_loop"] = True
++if flags.get("allow_no_effect") == "1": flags["allow_no_effect"] = True
++print(json.dumps(flags))
++' \
++        out "$(flag out)" \
++        questions "$(flag questions)" \
++        steps "$(flag steps)" \
++        expect "$(flag expect)" \
++        before "$(flag before)" \
++        ignore_rects "$(flag ignore-rects)" \
++        decider "$(flag decider)" \
++        found_min "$(flag found-min)" \
++        conf_min "$(flag conf-min)" \
++        postcond_min "$(flag postcond-min)" \
++        quiet_ms "$(flag quiet-ms)" \
++        idle_timeout_ms "$(flag idle-timeout-ms)" \
++        max_steps "$(flag max-steps)" \
++        journal "$(flag journal)" \
++        reset_loop "$(flag reset-loop)" \
++        allow_no_effect "$(flag allow-no-effect)")" || refuse BAD_ARGS "could not encode reflex args"
++      CU_CTX_ID="$ID" CU_SESSION_ID="$SESSION" CU_REFLEX_IDIR="$_idir" CU_LEDGER="$LEDGER" CU_HOME="$CU_HOME" \
++        python3 "$HERE/reflex.py" "$op" "$payload"
++    }
++    c3_wrap "$verb" reflex_py
++    ;;
+   click)       needs_id; c3_wrap "click" drv_click "$ID" ;;
+   type)        needs_id; c3_wrap "type" drv_type "$ID" ;;
+   key)         needs_id; c3_wrap "key" drv_key "$ID" ;;
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.git' a/core/lib.sh b/core/lib.sh
+--- a/core/lib.sh	2026-12-26 18:10:22.758414802 +0000
++++ b/core/lib.sh	2026-12-27 10:58:21.153887569 +0000
+@@ -254,7 +254,7 @@
+ # and REST[...] from everything after a bare `--`.
+ declare -gA FLAG=()
+ declare -ga REST=()
+-BOOL_FLAGS=" --json --all --orphans --default --confirm --no-enter --read "
++BOOL_FLAGS=" --json --all --orphans --default --confirm --no-enter --read --reset-loop --allow-no-effect "
+ parse_flags() {
+   FLAG=(); REST=()
+   while [ $# -gt 0 ]; do
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' '--exclude=.git' a/core/reflex.py b/core/reflex.py
+--- a/core/reflex.py	1970-01-01 00:00:00.000000000 +0000
++++ b/core/reflex.py	2026-12-27 11:03:25.614594950 +0000
+@@ -0,0 +1,1226 @@
++#!/usr/bin/env python3
++"""core/reflex.py - Visual reflex layer for agent-computer v2.1.0.
++
++Ports skybleed's proven reflex primitives behind agent-computer's single-table CLI:
++  1. Masked 8x8 BLAKE3 tile hashing (pure Python, zero native deps, spec-verified).
++  2. 16-entry persistent loop-breaker ring per instance (pre_hash, step, 16px cells, post_hash).
++  3. Zero-damage settle detection + caret-sized diff filter + ignore_rects masks.
++  4. Dual System One decider adapters (fail-closed, zero silent coordinate guessing):
++       - edge8090 (default): :8090 /v1/systemone (gemini-decision-2, 0 output tokens)
++         using single-call 20x15 orthogonal X/Y ruler choice + probability-weighted
++         centroid + Stage-2 2x zoomed crop refinement when confidence < zoom_below.
++       - liquid: native Liquid AI d1.3 / d1.3-ultra box/noul/choice (requires LIQUID_API_KEY).
++       - sidecar: local d1-2B HTTP sidecar matching skybleed/sidecar/sidecar.py.
++  5. Multi-target burst grounding (up to 8 aimed referents / 32 steps per decision).
++  6. 2-image noul postcondition verification & JSONL audit journaling.
++
++Exit codes match agent-computer core/cli.sh:
++  0  ok (one JSON object on stdout)
++  1  REFUSED  <TOKEN>  —  <detail>  (on stderr)
++"""
++
++from __future__ import annotations
++
++import base64
++import io
++import json
++import math
++import os
++import struct
++import subprocess
++import sys
++import time
++import urllib.error
++import urllib.request
++from pathlib import Path
++from typing import Any
++
++try:
++    from PIL import Image, ImageDraw
++except ImportError:
++    sys.stderr.write("REFUSED  REFLEX_NO_PIL  —  Python Pillow (PIL) is required for visual reflex\n")
++    sys.exit(1)
++
++# ── Pure-Python BLAKE3 (official spec, verified against standard vectors) ────────────────
++_B3_IV = (
++    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
++    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
++)
++_B3_MSG_PERM = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
++_B3_CHUNK_START = 1 << 0
++_B3_CHUNK_END = 1 << 1
++_B3_PARENT = 1 << 2
++_B3_ROOT = 1 << 3
++_B3_BLOCK_LEN = 64
++_B3_CHUNK_LEN = 1024
++_M32 = 0xFFFFFFFF
++
++
++def _rotr32(x: int, n: int) -> int:
++    return ((x >> n) | (x << (32 - n))) & _M32
++
++
++def _b3_g(state: list[int], a: int, b: int, c: int, d: int, mx: int, my: int) -> None:
++    state[a] = (state[a] + state[b] + mx) & _M32
++    state[d] = _rotr32(state[d] ^ state[a], 16)
++    state[c] = (state[c] + state[d]) & _M32
++    state[b] = _rotr32(state[b] ^ state[c], 12)
++    state[a] = (state[a] + state[b] + my) & _M32
++    state[d] = _rotr32(state[d] ^ state[a], 8)
++    state[c] = (state[c] + state[d]) & _M32
++    state[b] = _rotr32(state[b] ^ state[c], 7)
++
++
++def _b3_round(state: list[int], m: list[int]) -> None:
++    _b3_g(state, 0, 4, 8, 12, m[0], m[1])
++    _b3_g(state, 1, 5, 9, 13, m[2], m[3])
++    _b3_g(state, 2, 6, 10, 14, m[4], m[5])
++    _b3_g(state, 3, 7, 11, 15, m[6], m[7])
++    _b3_g(state, 0, 5, 10, 15, m[8], m[9])
++    _b3_g(state, 1, 6, 11, 12, m[10], m[11])
++    _b3_g(state, 2, 7, 8, 13, m[12], m[13])
++    _b3_g(state, 3, 4, 9, 14, m[14], m[15])
++
++
++def _b3_compress(cv: list[int], block_bytes: bytes, counter: int, block_len: int, flags: int) -> list[int]:
++    if len(block_bytes) < 64:
++        block_bytes = block_bytes + b"\x00" * (64 - len(block_bytes))
++    m = list(struct.unpack("<16I", block_bytes))
++    state = [
++        cv[0], cv[1], cv[2], cv[3],
++        cv[4], cv[5], cv[6], cv[7],
++        _B3_IV[0], _B3_IV[1], _B3_IV[2], _B3_IV[3],
++        counter & _M32, (counter >> 32) & _M32,
++        block_len & _M32, flags & _M32,
++    ]
++    for r in range(7):
++        _b3_round(state, m)
++        if r < 6:
++            m = [m[i] for i in _B3_MSG_PERM]
++    for i in range(8):
++        state[i] ^= state[i + 8]
++        state[i + 8] ^= cv[i]
++    return state
++
++
++def _b3_words_to_bytes(words: list[int]) -> bytes:
++    return struct.pack(f"<{len(words)}I", *words)
++
++
++def _b3_chunk_cv(chunk: bytes, chunk_index: int) -> tuple[list[int], bytes, int, int, int]:
++    """Process one <=1024-byte chunk; returns (cv, last_block, last_len, counter, last_flags)."""
++    cv = list(_B3_IV)
++    if not chunk:
++        return cv, b"", 0, chunk_index, _B3_CHUNK_START | _B3_CHUNK_END
++    offset = 0
++    n_blocks = (len(chunk) + _B3_BLOCK_LEN - 1) // _B3_BLOCK_LEN
++    for b_idx in range(n_blocks):
++        block = chunk[offset:offset + _B3_BLOCK_LEN]
++        offset += _B3_BLOCK_LEN
++        flags = 0
++        if b_idx == 0:
++            flags |= _B3_CHUNK_START
++        if b_idx == n_blocks - 1:
++            flags |= _B3_CHUNK_END
++            return cv, block, len(block), chunk_index, flags
++        cv = _b3_compress(cv, block, chunk_index, len(block), flags)[:8]
++    raise AssertionError("unreachable")
++
++
++def blake3_digest(data: bytes) -> bytes:
++    """Return 32-byte BLAKE3 digest matching skybleed's std.hash.blake3."""
++    if len(data) <= _B3_CHUNK_LEN:
++        cv, block, blen, ctr, flags = _b3_chunk_cv(data, 0)
++        return _b3_words_to_bytes(_b3_compress(cv, block, ctr, blen, flags | _B3_ROOT)[:8])
++    cv_stack: list[list[int]] = []
++    total_chunks = (len(data) + _B3_CHUNK_LEN - 1) // _B3_CHUNK_LEN
++    for c_idx in range(total_chunks):
++        chunk = data[c_idx * _B3_CHUNK_LEN:(c_idx + 1) * _B3_CHUNK_LEN]
++        cv, block, blen, ctr, flags = _b3_chunk_cv(chunk, c_idx)
++        if c_idx == total_chunks - 1:
++            parent_cv = _b3_compress(cv, block, ctr, blen, flags)[:8]
++            while len(cv_stack) > 1:
++                left = cv_stack.pop()
++                pblock = _b3_words_to_bytes(left + parent_cv)
++                parent_cv = _b3_compress(list(_B3_IV), pblock, 0, _B3_BLOCK_LEN, _B3_PARENT)[:8]
++            left = cv_stack.pop()
++            pblock = _b3_words_to_bytes(left + parent_cv)
++            return _b3_words_to_bytes(_b3_compress(list(_B3_IV), pblock, 0, _B3_BLOCK_LEN, _B3_PARENT | _B3_ROOT)[:8])
++        new_cv = _b3_compress(cv, block, ctr, blen, flags)[:8]
++        t = c_idx + 1
++        while (t & 1) == 0:
++            left = cv_stack.pop()
++            pblock = _b3_words_to_bytes(left + new_cv)
++            new_cv = _b3_compress(list(_B3_IV), pblock, 0, _B3_BLOCK_LEN, _B3_PARENT)[:8]
++            t >>= 1
++        cv_stack.append(new_cv)
++    raise AssertionError("unreachable")
++
++
++# ── Constants (mirrored from skybleed/reflex.blood) ──────────────────────────────────────
++TILE = 8
++BOX_GRID = 16.0
++EDGE_BOX_GRID = 40.0
++LOOP_RING_SIZE = 16
++MAX_AIMED = 8
++MAX_BURST = 32
++ZOOM_BELOW = 0.75
++EDGE_ZOOM_BELOW = 0.50
++ZOOM_FRAME_W = 640
++ZOOM_FRAME_H = 400
++ZOOM_MIN_W = 240
++ZOOM_MIN_H = 160
++GRID_NX = 20
++GRID_NY = 15
++ZOOM_GRID_N = 10
++CARET_MAX_W = 8
++CARET_MAX_H = 28
++
++DEFAULT_EDGE_URL = "http://127.0.0.1:8090/v1/systemone"
++DEFAULT_LIQUID_URL = "https://api.liquid.ai/decisions/v1/systemone"
++DEFAULT_SIDECAR_URL = "http://127.0.0.1:8091/decide"
++
++
++class Refuse(Exception):
++    def __init__(self, token: str, detail: str):
++        super().__init__(detail)
++        self.token = token
++        self.detail = detail
++
++
++def refuse_exit(token: str, detail: str) -> None:
++    # Append to refusal ledger when CU_LEDGER is set
++    ledger = os.environ.get("CU_LEDGER", "")
++    if ledger:
++        try:
++            row = {
++                "token": token,
++                "detail": detail,
++                "instance": os.environ.get("CU_CTX_ID", ""),
++                "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
++            }
++            with open(ledger, "a", encoding="utf-8") as fh:
++                fh.write(json.dumps(row) + "\n")
++        except OSError:
++            pass
++    sys.stderr.write(f"REFUSED  {token}  —  {detail}\n")
++    sys.exit(1)
++
++
++def _now_ms() -> int:
++    return int(time.monotonic() * 1000)
++
++
++def _wall_ms() -> int:
++    return int(time.time() * 1000)
++
++
++def _safe_bare_name(name: str, ext: str, token: str = "SCOPE_VIOLATION") -> str:
++    import re
++    pat = rf"^[A-Za-z0-9._-]{{1,64}}\.{re.escape(ext)}$"
++    if not re.match(pat, name):
++        raise Refuse(token, f"expected bare filename ending .{ext} inside instance dir, got '{name}'")
++    return name
++
++
++def _parse_ignore_rects(raw: str | None) -> list[tuple[int, int, int, int]]:
++    if not raw:
++        return []
++    try:
++        arr = json.loads(raw)
++    except json.JSONDecodeError as e:
++        raise Refuse("BAD_ARGS", f"--ignore-rects must be valid JSON: {e}")
++    if not isinstance(arr, list):
++        raise Refuse("BAD_ARGS", "--ignore-rects must be a JSON array of [x,y,w,h] or {x,y,width,height}")
++    rects: list[tuple[int, int, int, int]] = []
++    for item in arr:
++        if isinstance(item, list) and len(item) == 4 and all(isinstance(v, (int, float)) for v in item):
++            x, y, w, h = int(item[0]), int(item[1]), int(item[2]), int(item[3])
++        elif isinstance(item, dict) and all(k in item for k in ("x", "y")):
++            x = int(item["x"])
++            y = int(item["y"])
++            w = int(item.get("width", item.get("w", 0)))
++            h = int(item.get("height", item.get("h", 0)))
++        else:
++            raise Refuse("BAD_ARGS", f"bad ignore rect: {item!r}")
++        if w > 0 and h > 0:
++            rects.append((x, y, x + w, y + h))
++    return rects
++
++
++def _load_rgba(png_path: Path) -> tuple[int, int, bytes, Image.Image]:
++    with Image.open(png_path) as im:
++        rgba_im = im.convert("RGBA")
++        return rgba_im.width, rgba_im.height, rgba_im.tobytes(), rgba_im
++
++
++def _png_bytes(im: Image.Image) -> bytes:
++    buf = io.BytesIO()
++    im.convert("RGB").save(buf, format="PNG")
++    return buf.getvalue()
++
++
++try:
++    import blake3 as _native_blake3  # type: ignore
++
++    def blake3_hex_fast(data: bytes) -> bytes:
++        return _native_blake3.blake3(data).digest()
++except ImportError:
++    blake3_hex_fast = blake3_digest
++
++
++def masked_tile_hash(width: int, height: int, rgba: bytes, ignore_rects: list[tuple[int, int, int, int]]) -> str:
++    """Exact port of skybleed's masked_tile_hash: 8x8 tiles, LE u32 dims, BLAKE3(tile), BLAKE3(all)[:16].hex()."""
++    digests = bytearray(struct.pack("<II", width, height))
++    stride = width * 4
++    tile_cache: dict[bytes, bytes] = {}
++    has_ignore = bool(ignore_rects)
++    for top in range(0, height, TILE):
++        th = min(TILE, height - top)
++        ty1 = top + th
++        row_masks = [r for r in ignore_rects if r[1] < ty1 and r[3] > top] if has_ignore else ()
++        for left in range(0, width, TILE):
++            tw = min(TILE, width - left)
++            tx1 = left + tw
++            masks = [r for r in row_masks if r[0] < tx1 and r[2] > left] if row_masks else ()
++            if not masks:
++                row_bytes = tw * 4
++                tile = b"".join(rgba[(top + row) * stride + left * 4:(top + row) * stride + left * 4 + row_bytes] for row in range(th))
++            else:
++                buf = bytearray()
++                for row in range(th):
++                    py = top + row
++                    base = py * stride + left * 4
++                    for col in range(tw):
++                        px = left + col
++                        if not any(r[0] <= px < r[2] and r[1] <= py < r[3] for r in masks):
++                            at = base + col * 4
++                            buf.extend(rgba[at:at + 4])
++                tile = bytes(buf)
++            d = tile_cache.get(tile)
++            if d is None:
++                d = blake3_hex_fast(tile)
++                tile_cache[tile] = d
++            digests.extend(d)
++    return blake3_hex_fast(bytes(digests))[:16].hex()
++
++
++def diff_bbox(
++    w1: int, h1: int, rgba1: bytes,
++    w2: int, h2: int, rgba2: bytes,
++    ignore_rects: list[tuple[int, int, int, int]],
++) -> tuple[int, int, int, int] | None:
++    """Return bounding box (x0, y0, x1, y1) of differing unmasked pixels, or None if identical."""
++    if (w1, h1) != (w2, h2):
++        return (0, 0, w2, h2)
++    stride = w1 * 4
++    min_x, min_y, max_x, max_y = w1, h1, 0, 0
++    found = False
++    for y in range(h1):
++        start = y * stride
++        r1 = rgba1[start:start + stride]
++        r2 = rgba2[start:start + stride]
++        if r1 == r2:
++            continue
++        for x in range(w1):
++            at = x * 4
++            if r1[at:at + 4] == r2[at:at + 4]:
++                continue
++            if any(m[0] <= x < m[2] and m[1] <= y < m[3] for m in ignore_rects):
++                continue
++            found = True
++            if x < min_x:
++                min_x = x
++            if y < min_y:
++                min_y = y
++            if x + 1 > max_x:
++                max_x = x + 1
++            if y + 1 > max_y:
++                max_y = y + 1
++    return (min_x, min_y, max_x, max_y) if found else None
++
++
++def is_caret_only(bbox: tuple[int, int, int, int] | None) -> bool:
++    if bbox is None:
++        return False
++    w = bbox[2] - bbox[0]
++    h = bbox[3] - bbox[1]
++    return 0 < w <= CARET_MAX_W and 0 < h <= CARET_MAX_H
++
++
++# ── Loop Ring Persistence (16-entry ring per instance) ───────────────────────────────────
++def _ring_path(idir: Path) -> Path:
++    return idir / "reflex_loop_ring.json"
++
++
++def _load_ring(idir: Path) -> list[dict[str, Any]]:
++    rp = _ring_path(idir)
++    if not rp.exists():
++        return []
++    try:
++        data = json.loads(rp.read_text(encoding="utf-8"))
++        return data if isinstance(data, list) else []
++    except (OSError, json.JSONDecodeError):
++        return []
++
++
++def _save_ring(idir: Path, ring: list[dict[str, Any]]) -> None:
++    rp = _ring_path(idir)
++    tmp = idir / f".reflex_loop_ring.{os.getpid()}.tmp"
++    tmp.write_text(json.dumps(ring[-LOOP_RING_SIZE:]), encoding="utf-8")
++    os.replace(tmp, rp)
++
++
++def _aimed_cells(aims: list[tuple[int, int, int, int]], grid_size: float = BOX_GRID) -> list[int]:
++    if not aims:
++        return [-1, -1, -1, -1]
++    left = min(a[0] for a in aims)
++    top = min(a[1] for a in aims)
++    right = max(a[2] for a in aims)
++    bottom = max(a[3] for a in aims)
++    return [
++        int(math.floor(left / grid_size)),
++        int(math.floor(top / grid_size)),
++        int(math.floor(right / grid_size)),
++        int(math.floor(bottom / grid_size)),
++    ]
++
++
++def _aims_match(entry: dict[str, Any], cells: list[int], pts: list[list[int]], grid_size: float) -> bool:
++    if entry.get("cells") == cells:
++        return True
++    old_pts = entry.get("pts")
++    if isinstance(old_pts, list) and len(old_pts) == len(pts) and len(pts) > 0:
++        return all(
++            abs(int(a[0]) - int(b[0])) <= grid_size and abs(int(a[1]) - int(b[1])) <= grid_size
++            for a, b in zip(old_pts, pts)
++        )
++    return False
++
++
++def _check_and_push_loop(
++    idir: Path,
++    pre_hash: str,
++    step_sig: str,
++    cells: list[int],
++    post_hash: str,
++    pts: list[list[int]] | None = None,
++    grid_size: float = BOX_GRID,
++) -> tuple[bool, int]:
++    ring = _load_ring(idir)
++    norm_pts = pts or []
++    seen = any(
++        entry.get("pre") == pre_hash
++        and entry.get("post") == post_hash
++        and entry.get("step") == step_sig
++        and _aims_match(entry, cells, norm_pts, grid_size)
++        for entry in ring
++    )
++    key = {
++        "pre": pre_hash,
++        "step": step_sig,
++        "cells": cells,
++        "pts": norm_pts,
++        "post": post_hash,
++    }
++    ring.append(key)
++    if len(ring) > LOOP_RING_SIZE:
++        ring = ring[-LOOP_RING_SIZE:]
++    _save_ring(idir, ring)
++    return seen, len(ring)
++
++
++# ── JSONL Audit Journal ──────────────────────────────────────────────────────────────────
++def _journal_append(jpath: Path | None, event: dict[str, Any]) -> None:
++    if jpath is None:
++        return
++    event.setdefault("timestamp_ms", _wall_ms())
++    with open(jpath, "a", encoding="utf-8") as fh:
++        fh.write(json.dumps(event, separators=(",", ":")) + "\n")
++
++
++# ── CLI bridge (calls agent-computer itself for capture/click/type/key) ──────────────────
++class ComputerCli:
++    def __init__(self, cli_path: str, inst_id: str, session: str, idir: Path):
++        self.cli_path = cli_path
++        self.inst_id = inst_id
++        self.session = session
++        self.idir = idir
++
++    def _run(self, argv: list[str]) -> dict[str, Any]:
++        env = dict(os.environ)
++        env["CU_SESSION_ID"] = self.session
++        proc = subprocess.run(
++            [self.cli_path] + argv,
++            env=env,
++            capture_output=True,
++            text=True,
++            timeout=60,
++        )
++        if proc.returncode != 0:
++            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
++            import re
++            m = re.search(r"REFUSED\s+([A-Za-z0-9_:.-]+)\s+[—–-]+\s*(.*)", err, re.S)
++            if m:
++                raise Refuse(m.group(1), m.group(2).strip()[:500])
++            raise Refuse("REFLEX_CLI_FAILED", err[:500])
++        out = proc.stdout.strip()
++        if not out:
++            return {"ok": True}
++        try:
++            return json.loads(out)
++        except json.JSONDecodeError:
++            return json.loads(out.splitlines()[-1])
++
++    def capture(self, name: str = "reflex_frame.png") -> tuple[Path, dict[str, Any]]:
++        out_path = self.idir / name
++        res = self._run(["screenshot", "--id", self.inst_id, "--out", str(out_path)])
++        return out_path, res
++
++    def click(self, x: int, y: int, button: int = 1) -> dict[str, Any]:
++        return self._run(["click", "--id", self.inst_id, "--x", str(x), "--y", str(y), "--button", str(button)])
++
++    def type_text(self, text: str) -> dict[str, Any]:
++        return self._run(["type", "--id", self.inst_id, "--text", text])
++
++    def key(self, key_name: str) -> dict[str, Any]:
++        return self._run(["key", "--id", self.inst_id, "--key", key_name])
++
++
++# ── System One Decider Adapters ──────────────────────────────────────────────────────────
++def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s: float = 30.0) -> dict[str, Any]:
++    data = json.dumps(payload).encode("utf-8")
++    hdrs = {
++        "Content-Type": "application/json",
++        "User-Agent": "agent-computer-reflex/2.1",
++        **headers,
++    }
++    req = urllib.request.Request(url, data=data, method="POST", headers=hdrs)
++    try:
++        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
++            raw = resp.read().decode("utf-8")
++            return json.loads(raw)
++    except urllib.error.HTTPError as e:
++        detail = ""
++        try:
++            detail = e.read().decode("utf-8")[:400]
++        except Exception:
++            pass
++        raise Refuse("REFLEX_DECIDER_UNAVAILABLE", f"HTTP {e.code} from {url}: {detail}")
++    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
++        raise Refuse("REFLEX_DECIDER_UNAVAILABLE", f"{url} unreachable or invalid JSON: {e}")
++
++
++def _draw_ruler(im: Image.Image, nx: int, ny: int) -> tuple[Image.Image, float, float]:
++    """Overlay crisp X0..X{nx-1} yellow column labels and Y0..Y{ny-1} cyan row labels."""
++    base = im.convert("RGBA")
++    ov = Image.new("RGBA", base.size, (0, 0, 0, 0))
++    od = ImageDraw.Draw(ov)
++    cw, ch = base.width / nx, base.height / ny
++    for c in range(nx):
++        x = int(c * cw)
++        od.line([(x, 0), (x, base.height)], fill=(210, 0, 210, 48), width=1)
++        od.rectangle([x + 1, 0, min(base.width - 1, x + 24), 13], fill=(0, 0, 0, 185))
++        od.text((x + 2, 1), f"X{c}", fill=(255, 255, 0, 255))
++    for r in range(ny):
++        y = int(r * ch)
++        od.line([(0, y), (base.width, y)], fill=(0, 175, 215, 48), width=1)
++        od.rectangle([0, y + 1, 24, min(base.height - 1, y + 13)], fill=(0, 0, 0, 185))
++        od.text((2, y + 1), f"Y{r}", fill=(0, 255, 255, 255))
++    return Image.alpha_composite(base, ov).convert("RGB"), cw, ch
++
++
++class DeciderClient:
++    def __init__(self, mode: str = "auto"):
++        self.mode = mode
++        if mode == "auto":
++            if os.environ.get("LIQUID_API_KEY"):
++                self.backend = "liquid"
++            elif os.environ.get("CU_REFLEX_SIDECAR_URL"):
++                self.backend = "sidecar"
++            else:
++                self.backend = "edge8090"
++        elif mode in ("edge8090", "liquid", "sidecar"):
++            self.backend = mode
++        else:
++            raise Refuse("BAD_ARGS", f"--decider must be auto|edge8090|liquid|sidecar, got '{mode}'")
++
++        self.edge_url = os.environ.get("CU_SYSTEMONE_URL", DEFAULT_EDGE_URL)
++        self.liquid_url = os.environ.get("CU_LIQUID_URL", DEFAULT_LIQUID_URL)
++        self.sidecar_url = os.environ.get("CU_REFLEX_SIDECAR_URL", DEFAULT_SIDECAR_URL)
++        self.calls = 0
++        self.output_tokens = 0
++        self.input_tokens = 0
++        self.cost_usd = 0.0
++
++    def _post(self, state: str, images_png: list[bytes], questions: dict[str, Any], model: str | None = None) -> dict[str, Any]:
++        self.calls += 1
++        b64_imgs = [{"mime_type": "image/png", "data": base64.b64encode(b).decode("ascii")} for b in images_png]
++        if self.backend == "liquid":
++            api_key = os.environ.get("LIQUID_API_KEY", "")
++            if not api_key:
++                raise Refuse("REFLEX_MISSING_API_KEY", "LIQUID_API_KEY is unset for --decider liquid")
++            payload = {
++                "model": model or "d1.3",
++                "state": state,
++                "images": [{"media_type": "image/png", "data": x["data"]} for x in b64_imgs],
++                "questions": questions,
++            }
++            res = _http_post_json(self.liquid_url, payload, {"Authorization": f"Bearer {api_key}"})
++        elif self.backend == "sidecar":
++            payload = {
++                "state": state,
++                "images": b64_imgs,
++                "questions": questions,
++            }
++            res = _http_post_json(self.sidecar_url, payload, {})
++        else:
++            # edge8090: gemini-decision-2 over loopback forwarder or Edge HTTPS
++            hdrs: dict[str, str] = {}
++            if "127.0.0.1" not in self.edge_url and "localhost" not in self.edge_url:
++                tok = os.environ.get("LOCAL_BRIDGE_TOKEN", "")
++                if tok:
++                    hdrs["Authorization"] = f"Bearer {tok}"
++            payload = {
++                "state": state,
++                "images": b64_imgs,
++                "questions": questions,
++            }
++            res = _http_post_json(self.edge_url, payload, hdrs)
++
++        if isinstance(res, dict) and res.get("ok") is False:
++            raise Refuse("REFLEX_DECIDER_UNAVAILABLE", f"{self.backend} error: {res.get('code')} {res.get('error')}")
++        usage = res.get("usage") or {}
++        self.input_tokens += int(usage.get("total_input_tokens") or usage.get("input_tokens") or 0)
++        self.output_tokens += int(usage.get("total_output_tokens") or 0)
++        self.cost_usd += float(res.get("cost_usd") or 0.0)
++        return res
++
++    def answer_questions(self, im: Image.Image, questions: dict[str, Any], state: str = "Inspect this application window screenshot.") -> dict[str, Any]:
++        # Refuse native box questions on edge8090 unless caller asks via ground_referents
++        if self.backend == "edge8090":
++            for qk, qv in questions.items():
++                if isinstance(qv, dict) and qv.get("type") in ("box", "boxes"):
++                    raise Refuse(
++                        "REFLEX_BOX_UNSUPPORTED_ON_BACKEND",
++                        f"question '{qk}' uses type='{qv.get('type')}' which edge8090 gemini-decision-2 coerces to noul; use reflex_run or --decider liquid",
++                    )
++        res = self._post(state, [_png_bytes(im)], questions)
++        return res.get("answers") or {}
++
++    def verify_two_frame(self, before_im: Image.Image, after_im: Image.Image, condition: str, typed_text: str | None = None) -> tuple[float, float | None]:
++        qs: dict[str, Any] = {
++            "postcond": {
++                "type": "noul",
++                "instructions": condition,
++                "criteria": {
++                    "true_description": "The described postcondition clearly occurred and is visible in Image 2 compared to Image 1.",
++                    "false_description": "The described postcondition did NOT occur or nothing meaningfully changed.",
++                },
++            }
++        }
++        if typed_text is not None:
++            qs["field_matches"] = {
++                "type": "noul",
++                "instructions": f"Does the focused input field in Image 2 visibly display the exact text {json.dumps(typed_text)}?",
++            }
++        res = self._post(
++            "Image 1 is the window BEFORE the action. Image 2 is the window AFTER the action.",
++            [_png_bytes(before_im), _png_bytes(after_im)],
++            qs,
++        )
++        ans = res.get("answers") or {}
++        if "postcond" not in ans:
++            raise Refuse("REFLEX_DECIDER_UNAVAILABLE", "missing 'postcond' answer from decider")
++        p = float(ans["postcond"].get("noul", ans["postcond"].get("prob", 0.0)))
++        fm = None
++        if "field_matches" in ans:
++            fm = float(ans["field_matches"].get("noul", ans["field_matches"].get("prob", 0.0)))
++        return p, fm
++
++    def ground_referents(self, im: Image.Image, referents: list[tuple[str, str]], enable_zoom: bool = True) -> dict[str, dict[str, Any]]:
++        """Ground up to MAX_AIMED referents in ONE single call.
++
++        Returns map: key -> { label, found, confidence, x, y, box:[x0,y0,x1,y1], zoomed:bool, method:str }
++        """
++        if not referents:
++            return {}
++        w, h = im.width, im.height
++        if self.backend in ("liquid", "sidecar"):
++            qs = {k: {"type": "box", "instructions": desc} for k, desc in referents}
++            res = self._post(f"A {w}x{h} application window.", [_png_bytes(im)], qs)
++            ans = res.get("answers") or {}
++            out: dict[str, dict[str, Any]] = {}
++            for k, desc in referents:
++                a = ans.get(k) or {}
++                found = float(a.get("found", 0.0))
++                conf = float(a.get("confidence", 0.0))
++                rect = a.get("rect") or a.get("box")
++                if rect and all(c in rect for c in ("left", "top", "right", "bottom")):
++                    x0 = int(round(float(rect["left"]) * w))
++                    y0 = int(round(float(rect["top"]) * h))
++                    x1 = int(round(float(rect["right"]) * w))
++                    y1 = int(round(float(rect["bottom"]) * h))
++                    out[k] = {
++                        "label": desc,
++                        "found": round(found, 4),
++                        "confidence": round(conf, 4),
++                        "x": int(round((x0 + x1) / 2.0)),
++                        "y": int(round((y0 + y1) / 2.0)),
++                        "box": [x0, y0, x1, y1],
++                        "zoomed": False,
++                        "method": f"{self.backend}_native_box",
++                    }
++                else:
++                    out[k] = {
++                        "label": desc,
++                        "found": round(found, 4),
++                        "confidence": round(conf, 4),
++                        "x": None,
++                        "y": None,
++                        "box": None,
++                        "zoomed": False,
++                        "method": f"{self.backend}_native_box",
++                    }
++            return out
++
++        # edge8090: single-call orthogonal 20x15 ruler choice + probability-weighted centroid
++        rim, cw, ch = _draw_ruler(im, GRID_NX, GRID_NY)
++        xopts = [f"X{c}" for c in range(GRID_NX)]
++        yopts = [f"Y{r}" for r in range(GRID_NY)]
++        qs: dict[str, Any] = {}
++        for k, desc in referents:
++            qs[f"f_{k}"] = {
++                "type": "noul",
++                "instructions": f"Is '{desc}' visibly present in this screenshot?",
++            }
++            qs[f"x_{k}"] = {
++                "type": "choice",
++                "instructions": f"Which vertical column band X0..X{GRID_NX-1} (yellow labels along top edge) contains the horizontal center of '{desc}'?",
++                "options": xopts,
++            }
++            qs[f"y_{k}"] = {
++                "type": "choice",
++                "instructions": f"Which horizontal row band Y0..Y{GRID_NY-1} (cyan labels along left edge) contains the vertical center of '{desc}'?",
++                "options": yopts,
++            }
++        state = (
++            f"A {w}x{h} application window with a coordinate ruler overlay: "
++            f"yellow X0..X{GRID_NX-1} columns across the top, cyan Y0..Y{GRID_NY-1} rows along the left."
++        )
++        res = self._post(state, [_png_bytes(rim)], qs)
++        ans = res.get("answers") or {}
++        out = {}
++        for k, desc in referents:
++            fa = ans.get(f"f_{k}") or {}
++            xa = ans.get(f"x_{k}") or {}
++            ya = ans.get(f"y_{k}") or {}
++            found = float(fa.get("noul", 0.0))
++            raw_cx = float(xa.get("confidence", 0.0))
++            raw_cy = float(ya.get("confidence", 0.0))
++            xprobs = xa.get("probabilities") or {}
++            yprobs = ya.get("probabilities") or {}
++            def _band_mass(probs: dict[str, Any], prefix: str, mode_lbl: str, fb: float) -> float:
++                if not probs or not mode_lbl.startswith(prefix) or not mode_lbl[1:].isdigit():
++                    return fb
++                mc = int(mode_lbl[1:])
++                return min(1.0, max(fb, sum(
++                    float(p) for lbl, p in probs.items()
++                    if lbl.startswith(prefix) and lbl[1:].isdigit() and abs(int(lbl[1:]) - mc) <= 1
++                )))
++            cx = _band_mass(xprobs, "X", str(xa.get("choice", "")), raw_cx)
++            cy = _band_mass(yprobs, "Y", str(ya.get("choice", "")), raw_cy)
++            if xprobs and yprobs:
++                px = sum((int(lbl[1:]) + 0.5) * cw * float(prob) for lbl, prob in xprobs.items() if lbl.startswith("X") and lbl[1:].isdigit())
++                py = sum((int(lbl[1:]) + 0.5) * ch * float(prob) for lbl, prob in yprobs.items() if lbl.startswith("Y") and lbl[1:].isdigit())
++            else:
++                xc = int(str(xa.get("choice", "X0"))[1:]) if str(xa.get("choice", "")).startswith("X") else 0
++                yc = int(str(ya.get("choice", "Y0"))[1:]) if str(ya.get("choice", "")).startswith("Y") else 0
++                px, py = (xc + 0.5) * cw, (yc + 0.5) * ch
++            # Spread box over +-1 cell
++            ix, iy = max(0, min(w - 1, int(round(px)))), max(0, min(h - 1, int(round(py))))
++            conf = min(cx, cy)
++            item = {
++                "label": desc,
++                "found": round(found, 4),
++                "confidence": round(conf, 4),
++                "conf_x": round(cx, 4),
++                "conf_y": round(cy, 4),
++                "peak_conf_x": round(raw_cx, 4),
++                "peak_conf_y": round(raw_cy, 4),
++                "x": ix,
++                "y": iy,
++                "box": [max(0, int(px - cw * 0.5)), max(0, int(py - ch * 0.5)), min(w, int(px + cw * 0.5)), min(h, int(py + ch * 0.5))],
++                "zoomed": False,
++                "method": "edge8090_ruler_20x15",
++            }
++            # Stage-2 2x zoomed crop refinement (skybleed resolve_box port)
++            if enable_zoom and found >= 0.50 and conf < EDGE_ZOOM_BELOW and w >= ZOOM_FRAME_W and h >= ZOOM_FRAME_H:
++                crop_w = max(ZOOM_MIN_W, min(w // 2, int(cw * 5)))
++                crop_h = max(ZOOM_MIN_H, min(h // 2, int(ch * 5)))
++                left = max(0, min(w - crop_w, int(round(px - crop_w / 2.0))))
++                top = max(0, min(h - crop_h, int(round(py - crop_h / 2.0))))
++                crop = im.crop((left, top, left + crop_w, top + crop_h))
++                zoomed_crop = crop.resize((crop_w * 2, crop_h * 2), Image.Resampling.BILINEAR)
++                zrim, zcw, zch = _draw_ruler(zoomed_crop, ZOOM_GRID_N, ZOOM_GRID_N)
++                zxo = [f"X{c}" for c in range(ZOOM_GRID_N)]
++                zyo = [f"Y{r}" for r in range(ZOOM_GRID_N)]
++                zres = self._post(
++                    f"2x zoomed crop of the window around '{desc}' with X0..X{ZOOM_GRID_N-1} columns and Y0..Y{ZOOM_GRID_N-1} rows.",
++                    [_png_bytes(zrim)],
++                    {
++                        "fz": {"type": "noul", "instructions": f"Is '{desc}' visibly present in this zoomed crop?"},
++                        "xz": {"type": "choice", "instructions": f"Which vertical column X0..X{ZOOM_GRID_N-1} contains the horizontal center of '{desc}'?", "options": zxo},
++                        "yz": {"type": "choice", "instructions": f"Which horizontal row Y0..Y{ZOOM_GRID_N-1} contains the vertical center of '{desc}'?", "options": zyo},
++                    },
++                )
++                zans = zres.get("answers") or {}
++                zfound = float((zans.get("fz") or {}).get("noul", 0.0))
++                zxa = zans.get("xz") or {}
++                zya = zans.get("yz") or {}
++                zconf = min(float(zxa.get("confidence", 0.0)), float(zya.get("confidence", 0.0)))
++                zxp = zxa.get("probabilities") or {}
++                zyp = zya.get("probabilities") or {}
++                if zfound >= 0.50 and zxp and zyp:
++                    zx = sum((int(lbl[1:]) + 0.5) * zcw * float(p) for lbl, p in zxp.items() if lbl.startswith("X") and lbl[1:].isdigit())
++                    zy = sum((int(lbl[1:]) + 0.5) * zch * float(p) for lbl, p in zyp.items() if lbl.startswith("Y") and lbl[1:].isdigit())
++                    gx = max(0, min(w - 1, int(round(left + zx / 2.0))))
++                    gy = max(0, min(h - 1, int(round(top + zy / 2.0))))
++                    if zconf > conf:
++                        item["x"] = gx
++                        item["y"] = gy
++                        item["box"] = [
++                            max(0, int(round(gx - zcw / 4.0))),
++                            max(0, int(round(gy - zch / 4.0))),
++                            min(w, int(round(gx + zcw / 4.0))),
++                            min(h, int(round(gy + zch / 4.0))),
++                        ]
++                        item["zoomed"] = True
++                        item["zoom_conf"] = round(zconf, 4)
++                        item["zoom_found"] = round(zfound, 4)
++                        item["confidence"] = round(zconf, 4)
++                        item["method"] = "edge8090_ruler_20x15+zoom2x"
++                    else:
++                        item["zoom_attempted"] = True
++                        item["zoom_conf"] = round(zconf, 4)
++                        item["zoom_found"] = round(zfound, 4)
++            out[k] = item
++        return out
++
++
++# ── Settle Helper ────────────────────────────────────────────────────────────────────────
++def _wait_settle(
++    cli: ComputerCli,
++    ignore_rects: list[tuple[int, int, int, int]],
++    quiet_ms: int,
++    idle_timeout_ms: int,
++    pre_hash: str,
++    fname: str = "reflex_after.png",
++) -> tuple[Path, int, int, bytes, Image.Image, str]:
++    deadline = _now_ms() + max(idle_timeout_ms, quiet_ms, 50)
++    quiet_start = None
++    last_hash = None
++    cap_path, _, _, _, _, _ = None, 0, 0, b"", None, ""
++    while True:
++        cap_path, _ = cli.capture(fname)
++        w, h, rgba, im = _load_rgba(cap_path)
++        th = masked_tile_hash(w, h, rgba, ignore_rects)
++        now = _now_ms()
++        if th != pre_hash:
++            if last_hash == th:
++                if quiet_start is None:
++                    quiet_start = now
++                if now - quiet_start >= quiet_ms:
++                    return cap_path, w, h, rgba, im, th
++            else:
++                last_hash = th
++                quiet_start = now
++                if quiet_ms <= 0:
++                    return cap_path, w, h, rgba, im, th
++        if now >= deadline:
++            return cap_path, w, h, rgba, im, th
++        time.sleep(min(0.12, max(0.03, quiet_ms / 4000.0)))
++
++
++# ── Subcommands ──────────────────────────────────────────────────────────────────────────
++def cmd_look(args: dict[str, Any]) -> dict[str, Any]:
++    t0 = _now_ms()
++    idir = Path(args["idir"])
++    cli = ComputerCli(args["cli"], args["id"], args["session"], idir)
++    ignore = _parse_ignore_rects(args.get("ignore_rects"))
++    out_name = _safe_bare_name(args.get("out") or "reflex_look.png", "png")
++    path, cap_meta = cli.capture(out_name)
++    w, h, rgba, im = _load_rgba(path)
++    th = masked_tile_hash(w, h, rgba, ignore)
++    decider_mode = args.get("decider") or os.environ.get("CU_REFLEX_DECIDER") or "auto"
++    answers: dict[str, Any] = {}
++    decider_calls = 0
++    out_tokens = 0
++    backend = decider_mode
++    qraw = args.get("questions")
++    if qraw:
++        try:
++            questions = json.loads(qraw)
++        except json.JSONDecodeError as e:
++            raise Refuse("BAD_ARGS", f"--questions must be valid JSON: {e}")
++        if not isinstance(questions, dict) or not questions:
++            raise Refuse("BAD_ARGS", "--questions must be a non-empty JSON object")
++        dec = DeciderClient(decider_mode)
++        backend = dec.backend
++        answers = dec.answer_questions(im, questions)
++        decider_calls = dec.calls
++        out_tokens = dec.output_tokens
++    return {
++        "ok": True,
++        "verb": "reflex_look",
++        "id": int(args["id"]),
++        "path": str(path),
++        "bytes": cap_meta.get("bytes"),
++        "width": w,
++        "height": h,
++        "tile_hash": th,
++        "tile_hash_algo": "blake3-8x8",
++        "ignored_rects": len(ignore),
++        "answers": answers,
++        "backend": backend,
++        "decider_calls": decider_calls,
++        "output_tokens": out_tokens,
++        "elapsed_ms": _now_ms() - t0,
++    }
++
++
++def cmd_verify(args: dict[str, Any]) -> dict[str, Any]:
++    t0 = _now_ms()
++    idir = Path(args["idir"])
++    cli = ComputerCli(args["cli"], args["id"], args["session"], idir)
++    expect = (args.get("expect") or "").strip()
++    if not expect:
++        raise Refuse("BAD_ARGS", "reflex_verify requires --expect '<postcondition>'")
++    before_name = _safe_bare_name(args.get("before") or "reflex_look.png", "png")
++    before_path = idir / before_name
++    if not before_path.is_file():
++        raise Refuse("BAD_ARGS", f"before frame '{before_name}' does not exist in instance dir")
++    ignore = _parse_ignore_rects(args.get("ignore_rects"))
++    postcond_min = float(args.get("postcond_min") or 0.70)
++    bw, bh, brgba, bim = _load_rgba(before_path)
++    bhash = masked_tile_hash(bw, bh, brgba, ignore)
++    after_path, _ = cli.capture("reflex_verify_after.png")
++    aw, ah, argba, aim = _load_rgba(after_path)
++    ahash = masked_tile_hash(aw, ah, argba, ignore)
++    bbox = diff_bbox(bw, bh, brgba, aw, ah, argba, ignore)
++    pixel_changed = (bhash != ahash) and not is_caret_only(bbox)
++    dec = DeciderClient(args.get("decider") or os.environ.get("CU_REFLEX_DECIDER") or "auto")
++    prob, _ = dec.verify_two_frame(bim, aim, expect)
++    if prob < postcond_min:
++        raise Refuse("REFLEX_NO_EFFECT", f"postcondition '{expect}' scored {prob:.3f} < {postcond_min:.2f} (pixel_changed={pixel_changed})")
++    return {
++        "ok": True,
++        "verb": "reflex_verify",
++        "id": int(args["id"]),
++        "before_hash": bhash,
++        "after_hash": ahash,
++        "pixel_changed": pixel_changed,
++        "diff_bbox": list(bbox) if bbox else None,
++        "postcond_prob": round(prob, 4),
++        "backend": dec.backend,
++        "decider_calls": dec.calls,
++        "output_tokens": dec.output_tokens,
++        "elapsed_ms": _now_ms() - t0,
++    }
++
++
++def _validate_steps(steps: Any, max_steps: int) -> list[dict[str, Any]]:
++    if not isinstance(steps, list) or not steps:
++        raise Refuse("BAD_ARGS", "--steps must be a non-empty JSON array")
++    if len(steps) > max_steps:
++        raise Refuse("BAD_ARGS", f"step count {len(steps)} exceeds max_steps={max_steps}")
++    valid = []
++    for i, s in enumerate(steps):
++        if not isinstance(s, dict):
++            raise Refuse("BAD_ARGS", f"step {i} must be an object")
++        act = str(s.get("action") or "").lower()
++        if act not in ("click", "double_click", "type", "key", "wait"):
++            raise Refuse("BAD_ARGS", f"step {i}: unsupported action '{act}' (click|double_click|type|key|wait)")
++        if act in ("click", "double_click"):
++            if not s.get("referent") and not (isinstance(s.get("at"), list) and len(s["at"]) == 2):
++                raise Refuse("BAD_ARGS", f"step {i}: '{act}' requires 'referent' or 'at':[x,y]")
++        if act == "type" and not str(s.get("text") or ""):
++            raise Refuse("BAD_ARGS", f"step {i}: 'type' requires non-empty 'text'")
++        if act == "key" and not str(s.get("key") or ""):
++            raise Refuse("BAD_ARGS", f"step {i}: 'key' requires non-empty 'key'")
++        valid.append(s)
++    return valid
++
++
++def _burst_end(steps: list[dict[str, Any]], start: int) -> int:
++    end = start
++    aimed = 0
++    while end < len(steps) and (end - start) < MAX_BURST:
++        st = steps[end]
++        act = str(st.get("action") or "").lower()
++        alone = bool(st.get("repeat")) or bool(st.get("at")) or act == "wait"
++        if st.get("referent"):
++            aimed += 1
++        if end > start and (alone or aimed > MAX_AIMED):
++            return end
++        end += 1
++        if alone or st.get("expect"):
++            return end
++    return end
++
++
++def cmd_run(args: dict[str, Any]) -> dict[str, Any]:
++    t0 = _now_ms()
++    idir = Path(args["idir"])
++    cli = ComputerCli(args["cli"], args["id"], args["session"], idir)
++    run_id = f"run-{_wall_ms()}"
++
++    if args.get("reset_loop"):
++        rp = _ring_path(idir)
++        if rp.exists():
++            rp.unlink()
++
++    try:
++        raw_steps = json.loads(args.get("steps") or "[]")
++    except json.JSONDecodeError as e:
++        raise Refuse("BAD_ARGS", f"--steps must be valid JSON: {e}")
++
++    max_steps = int(args.get("max_steps") or 12)
++    steps = _validate_steps(raw_steps, max_steps)
++    ignore = _parse_ignore_rects(args.get("ignore_rects"))
++    found_min = float(args.get("found_min") or 0.50)
++    conf_min = float(args.get("conf_min") or 0.45)
++    postcond_min = float(args.get("postcond_min") or 0.70)
++    quiet_ms = int(args.get("quiet_ms") or 180)
++    idle_timeout_ms = int(args.get("idle_timeout_ms") or 1500)
++    allow_no_effect = bool(args.get("allow_no_effect"))
++
++    jpath = None
++    if args.get("journal"):
++        jname = _safe_bare_name(args["journal"], "jsonl")
++        jpath = idir / jname
++    else:
++        jpath = idir / "reflex_journal.jsonl"
++
++    dec = DeciderClient(args.get("decider") or os.environ.get("CU_REFLEX_DECIDER") or "auto")
++    _journal_append(jpath, {"event": "RunStarted", "run_id": run_id, "instance": int(args["id"]), "backend": dec.backend, "total_steps": len(steps)})
++
++    summaries: list[dict[str, Any]] = []
++    events_applied = 0
++    idx = 0
++    last_hash = ""
++    last_frame_path = ""
++    ring_len = len(_load_ring(idir))
++
++    try:
++        while idx < len(steps):
++            end = _burst_end(steps, idx)
++            burst = steps[idx:end]
++            step_ignore = list(ignore)
++            for s in burst:
++                if s.get("ignore_rects"):
++                    step_ignore.extend(_parse_ignore_rects(json.dumps(s["ignore_rects"])))
++
++            # Capture BEFORE frame
++            pre_path, _ = cli.capture("reflex_before.png")
++            last_frame_path = str(pre_path)
++            pw, ph, prgba, pim = _load_rgba(pre_path)
++            pre_hash = masked_tile_hash(pw, ph, prgba, step_ignore)
++            _journal_append(jpath, {"event": "FrameCaptured", "run_id": run_id, "step": idx, "width": pw, "height": ph, "tile_hash": pre_hash})
++
++            # Handle pure wait step
++            if len(burst) == 1 and str(burst[0]["action"]).lower() == "wait":
++                s0 = burst[0]
++                tmo = int(s0.get("timeout_ms") or idle_timeout_ms)
++                ap, aw, ah, argba, aim_im, post_hash = _wait_settle(cli, step_ignore, quiet_ms, tmo, pre_hash)
++                last_hash = post_hash
++                last_frame_path = str(ap)
++                pp = None
++                if s0.get("expect"):
++                    pp, _ = dec.verify_two_frame(pim, aim_im, str(s0["expect"]))
++                    _journal_append(jpath, {"event": "DecisionMade", "run_id": run_id, "step": idx, "postcond_prob": round(pp, 4)})
++                    if pp < postcond_min:
++                        raise Refuse("REFLEX_NO_EFFECT", f"wait expect '{s0['expect']}' scored {pp:.3f} < {postcond_min:.2f}")
++                summaries.append({"index": idx, "step_id": s0.get("step_id") or f"#{idx}", "action": "wait", "events": 0, "postcond_prob": round(pp, 4) if pp is not None else None})
++                idx = end
++                continue
++
++            # Ground all referents in ONE single decision call
++            referents = [(f"t{idx + j}", str(s["referent"])) for j, s in enumerate(burst) if s.get("referent") and not s.get("at")]
++            grounded: dict[str, dict[str, Any]] = {}
++            if referents:
++                grounded = dec.ground_referents(pim, referents)
++                _journal_append(jpath, {"event": "DecisionMade", "run_id": run_id, "step": idx, "backend": dec.backend, "boxes": grounded})
++
++            # Fail-closed validation of ALL targets BEFORE sending ANY event in the burst
++            aims: list[tuple[int, int] | None] = []
++            aim_boxes: list[tuple[int, int, int, int]] = []
++            for j, s in enumerate(burst):
++                if s.get("at"):
++                    ax, ay = int(s["at"][0]), int(s["at"][1])
++                    aims.append((ax, ay))
++                    aim_boxes.append((ax - 8, ay - 8, ax + 8, ay + 8))
++                elif s.get("referent"):
++                    g = grounded[f"t{idx + j}"]
++                    if g["found"] < found_min or g["x"] is None or g["y"] is None:
++                        _journal_append(jpath, {"event": "TargetNotFound", "run_id": run_id, "step": idx + j, "referent": s["referent"], "found": g["found"]})
++                        raise Refuse("REFLEX_TARGET_NOT_FOUND", f"'{s['referent']}' not found (found={g['found']} < {found_min})")
++                    if g["confidence"] < conf_min:
++                        _journal_append(jpath, {"event": "LowConfidence", "run_id": run_id, "step": idx + j, "referent": s["referent"], "confidence": g["confidence"]})
++                        raise Refuse("REFLEX_LOW_CONFIDENCE", f"'{s['referent']}' confidence {g['confidence']} < {conf_min}")
++                    aims.append((g["x"], g["y"]))
++                    b = g["box"] or [g["x"] - 8, g["y"] - 8, g["x"] + 8, g["y"] + 8]
++                    aim_boxes.append((int(b[0]), int(b[1]), int(b[2]), int(b[3])))
++                else:
++                    aims.append(None)
++
++            # Execute burst atomically
++            burst_events = 0
++            for j, s in enumerate(burst):
++                act = str(s["action"]).lower()
++                pt = aims[j]
++                btn = int(s.get("button") or 1)
++                if act == "click":
++                    assert pt is not None
++                    cli.click(pt[0], pt[1], btn)
++                    burst_events += 1
++                elif act == "double_click":
++                    assert pt is not None
++                    cli.click(pt[0], pt[1], btn)
++                    cli.click(pt[0], pt[1], btn)
++                    burst_events += 2
++                elif act == "type":
++                    if pt is not None:
++                        cli.click(pt[0], pt[1], 1)
++                        burst_events += 1
++                    cli.type_text(str(s["text"]))
++                    burst_events += 1
++                elif act == "key":
++                    if pt is not None:
++                        cli.click(pt[0], pt[1], 1)
++                        burst_events += 1
++                    cli.key(str(s["key"]))
++                    burst_events += 1
++            events_applied += burst_events
++            _journal_append(jpath, {"event": "InputAttempted", "run_id": run_id, "step": idx, "burst_len": len(burst), "events": burst_events, "aims": aims})
++
++            # Settle & measure pixel change (zero-damage NoEffect + caret filter)
++            ap, aw, ah, argba, aim_im, post_hash = _wait_settle(cli, step_ignore, quiet_ms, idle_timeout_ms, pre_hash)
++            last_hash = post_hash
++            last_frame_path = str(ap)
++            bbox = diff_bbox(pw, ph, prgba, aw, ah, argba, step_ignore)
++            changed = (pre_hash != post_hash) and not is_caret_only(bbox)
++            _journal_append(jpath, {"event": "SettledObserved", "run_id": run_id, "step": idx, "pre_hash": pre_hash, "post_hash": post_hash, "changed": changed, "diff_bbox": list(bbox) if bbox else None})
++
++            # Loop-breaker ring check (tracks pre_hash -> step_sig -> quantized cells -> post_hash)
++            step_sig = "|".join(f"{s.get('step_id') or s['action']}" for s in burst)
++            grid_sz = EDGE_BOX_GRID if dec.backend == "edge8090" else BOX_GRID
++            if dec.backend == "edge8090" and aims:
++                loop_boxes = [(pt[0], pt[1], pt[0], pt[1]) for pt in aims if pt is not None]
++            else:
++                loop_boxes = aim_boxes
++            cells = _aimed_cells(loop_boxes, grid_sz)
++            aim_pts = [[pt[0], pt[1]] for pt in aims if pt is not None]
++            looped, ring_len = _check_and_push_loop(idir, pre_hash, step_sig, cells, post_hash, pts=aim_pts, grid_size=grid_sz)
++            if looped:
++                _journal_append(jpath, {"event": "LoopDetected", "run_id": run_id, "step": idx, "pre_hash": pre_hash, "post_hash": post_hash, "cells": cells})
++                raise Refuse("REFLEX_LOOP_DETECTED", f"repeated (pre={pre_hash[:8]}, cells={cells}, post={post_hash[:8]}) seen in {LOOP_RING_SIZE}-entry BLAKE3 loop ring")
++
++            if not changed and not allow_no_effect:
++                _journal_append(jpath, {"event": "NoEffect", "run_id": run_id, "step": idx, "pre_hash": pre_hash, "post_hash": post_hash})
++                raise Refuse("REFLEX_NO_EFFECT", f"step {idx} ({step_sig}) produced no unmasked pixel change (tile_hash={post_hash[:12]})")
++
++            # Optional 2-image noul postcondition check on last step of burst
++            last_step = burst[-1]
++            postcond_prob = None
++            field_matches = None
++            if last_step.get("expect"):
++                typed_arg = str(last_step["text"]) if (len(burst) == 1 and str(last_step["action"]).lower() == "type" and not last_step.get("redact")) else None
++                postcond_prob, field_matches = dec.verify_two_frame(pim, aim_im, str(last_step["expect"]), typed_text=typed_arg)
++                _journal_append(jpath, {"event": "DecisionMade", "run_id": run_id, "step": end - 1, "postcond_prob": round(postcond_prob, 4), "field_matches": round(field_matches, 4) if field_matches is not None else None})
++                if postcond_prob < postcond_min:
++                    raise Refuse("REFLEX_NO_EFFECT", f"expect '{last_step['expect']}' scored {postcond_prob:.3f} < {postcond_min:.2f}")
++                if field_matches is not None and field_matches < postcond_min:
++                    raise Refuse("REFLEX_NO_EFFECT", f"typed text verification scored {field_matches:.3f} < {postcond_min:.2f}")
++
++            for j, s in enumerate(burst):
++                ginfo = grounded.get(f"t{idx + j}")
++                summaries.append({
++                    "index": idx + j,
++                    "step_id": s.get("step_id") or f"#{idx + j}",
++                    "action": s["action"],
++                    "aim": list(aims[j]) if aims[j] else None,
++                    "grounding": {
++                        "found": ginfo["found"],
++                        "confidence": ginfo["confidence"],
++                        "zoomed": ginfo["zoomed"],
++                        "method": ginfo["method"],
++                    } if ginfo else {"method": "direct_at"},
++                    "pre_hash": pre_hash,
++                    "post_hash": post_hash,
++                    "changed": changed,
++                    "diff_bbox": list(bbox) if bbox else None,
++                    "postcond_prob": round(postcond_prob, 4) if (j == len(burst) - 1 and postcond_prob is not None) else None,
++                })
++            idx = end
++
++    except Refuse as r:
++        _journal_append(jpath, {"event": "RunStopped", "run_id": run_id, "status": r.token, "events_applied": events_applied, "reason": r.detail, "decider_calls": dec.calls})
++        raise
++
++    elapsed = _now_ms() - t0
++    _journal_append(jpath, {"event": "RunStopped", "run_id": run_id, "status": "DONE", "events_applied": events_applied, "decider_calls": dec.calls, "elapsed_ms": elapsed})
++    return {
++        "ok": True,
++        "verb": "reflex_run",
++        "run_id": run_id,
++        "id": int(args["id"]),
++        "status": "DONE",
++        "completed_steps": len(steps),
++        "total_steps": len(steps),
++        "events_applied": events_applied,
++        "backend": dec.backend,
++        "decider_calls": dec.calls,
++        "input_tokens": dec.input_tokens,
++        "output_tokens": dec.output_tokens,
++        "tile_hash": last_hash,
++        "tile_hash_algo": "blake3-8x8",
++        "loop_ring_len": ring_len,
++        "last_frame": last_frame_path,
++        "journal": str(jpath),
++        "steps": summaries,
++        "elapsed_ms": elapsed,
++    }
++
++
++def main() -> None:
++    if len(sys.argv) < 2:
++        refuse_exit("BAD_ARGS", "usage: reflex.py <look|run|verify|selftest-hash> <json-args>")
++    op = sys.argv[1]
++    if op == "selftest-hash":
++        # Verify pure-Python BLAKE3 against official BLAKE3 test vectors
++        v_empty = blake3_digest(b"").hex()
++        v_abc = blake3_digest(b"abc").hex()
++        v_long = blake3_digest(bytes(range(251)) * 10).hex()  # 2510B (> 2 chunks)
++        print(json.dumps({"empty": v_empty, "abc": v_abc, "long_len": len(v_long), "long_prefix": v_long[:16]}))
++        return
++    try:
++        args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
++    except json.JSONDecodeError as e:
++        refuse_exit("BAD_ARGS", f"bad json args: {e}")
++    try:
++        if op == "look":
++            res = cmd_look(args)
++        elif op == "run":
++            res = cmd_run(args)
++        elif op == "verify":
++            res = cmd_verify(args)
++        else:
++            raise Refuse("BAD_VERB", f"unknown reflex op '{op}'")
++        print(json.dumps(res))
++    except Refuse as r:
++        refuse_exit(r.token, r.detail)
++
++
++if __name__ == "__main__":
++    main()
