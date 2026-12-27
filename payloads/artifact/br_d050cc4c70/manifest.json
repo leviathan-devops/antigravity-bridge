@@ -1,0 +1,11 @@
+{
+  "$schema": "agy.bridge-submission.v3",
+  "submission_id": "br_d050cc4c70",
+  "from_session": "kraken-tentacle-1",
+  "payload_type": "artifact",
+  "target": "",
+  "title": "Engineering Report: Kraken Routing & Paragon v2.4.0 Fix (20/20 Live Dogfood)",
+  "hostname": "devbox",
+  "created_at": "2026-12-27T12:11:01Z",
+  "payload_file": "engineering_report_kraken_routing.md"
+}
