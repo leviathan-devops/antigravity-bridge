@@ -1,0 +1,11 @@
+{
+  "$schema": "agy.bridge-submission.v3",
+  "submission_id": "br_5f5c72c64a",
+  "from_session": "kraken-tentacle-1",
+  "payload_type": "patch",
+  "target": "",
+  "title": "AGENTS.md Canon Law: Zero-Permission Autonomy & First-Principles E2E Execution (17,798 B <= 18 KB)",
+  "hostname": "devbox",
+  "created_at": "2026-12-27T15:07:47Z",
+  "payload_file": "agents_md_autonomy_canon_law.patch"
+}
