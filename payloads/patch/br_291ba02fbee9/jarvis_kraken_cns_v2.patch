@@ -1,0 +1,173 @@
+--- /home/antigravity/workspace/tentacle-2/kraken_overhaul/host_ro/jarvis_kraken_cns.py	2026-12-27 15:21:43.503206761 +0000
++++ /home/antigravity/workspace/tentacle-2/kraken_overhaul/jarvis_kraken_cns.py	2026-12-27 15:29:21.104508378 +0000
+@@ -1,16 +1,10 @@
+ #!/usr/bin/env python3
+-"""jarvis_kraken_cns.py — Dedicated Brain-1 TDAI Team (`Jarvis Discord Kraken`) Octopus CNS Shared Memory.
++"""jarvis_kraken_cns.py — Dedicated Brain-1 TDAI Team (`Jarvis discord kraken CNS`) Octopus CNS Shared Memory.
+ 
+-Provides ONE live shared context window across Primary Neon (JARVIS Admin, 80% orchestrator / 20%
+-direct agent) and all concurrent dynamic-light-XHigh Kraken tentacles:
+-  - Dedicated TDAI Team: `Jarvis Discord Kraken` (isolated from general antigravity-swe vault)
+-  - Shared CNS Agent: `Jarvis Discord Kraken CNS` (read/written by Primary + all tentacles)
+-  - Zero secret storage: references `admin_key_file` path from `~/.gemini/config/tdai-identity.json`
+-
+-CLI:
+-  jarvis_kraken_cns.py ensure
+-  jarvis_kraken_cns.py write --source <src> --ticket-id <tid> --text <summary> [--tags <t>]
+-  jarvis_kraken_cns.py recall --query <q> [--limit 6]
++v2.0 hardening (Octopus CNS Overhaul):
++  - Zero silent `except Exception: pass` swallows (loud stderr diagnostics).
++  - Defense-in-depth secret redaction via `kraken_octopus_core.redact_secrets` (AKIA/PEM/JWT/API_KEY=).
++  - Per-line resilient JSONL tail parsing (1 corrupt line never drops healthy deltas).
+ """
+ from __future__ import annotations
+ 
+@@ -24,6 +18,16 @@
+ from pathlib import Path
+ from typing import Any
+ 
++HERE = Path(__file__).resolve().parent
++if str(HERE) not in sys.path:
++    sys.path.insert(0, str(HERE))
++
++try:
++    import kraken_octopus_core as _octopus_core  # noqa: E402
++except ImportError as _core_exc:
++    sys.stderr.write(f"[jarvis_kraken_cns] WARN core_unavailable: {_core_exc}\n")
++    _octopus_core = None  # type: ignore[assignment]
++
+ TDAI_SCRIPTS = "/home/leviathan/.gemini/config/plugins/tencentdb-memory/scripts"
+ if TDAI_SCRIPTS not in sys.path:
+     sys.path.insert(0, TDAI_SCRIPTS)
+@@ -45,6 +49,13 @@
+     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+ 
+ 
++def _scrub(text: str) -> str:
++    out = tencentdb_client.redact(text)
++    if _octopus_core is not None:
++        out = _octopus_core.redact_secrets(out)
++    return out
++
++
+ def _post_tdai(cfg: dict[str, Any], path: str, body: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+     key = Path(cfg["admin_key_file"]).expanduser().read_text(encoding="utf-8").strip()
+     core = str(cfg["core"]).rstrip("/")
+@@ -65,19 +76,18 @@
+ 
+ 
+ def ensure_kraken_team(force_refresh: bool = False) -> dict[str, Any]:
+-    """Ensure dedicated `Jarvis Discord Kraken` TDAI team & CNS agent exist on :8420."""
++    """Ensure dedicated `Jarvis discord kraken CNS` TDAI team & CNS agent exist on :8420."""
+     if not force_refresh and KRAKEN_TEAM_META_PATH.is_file():
+         try:
+             meta = json.loads(KRAKEN_TEAM_META_PATH.read_text(encoding="utf-8"))
+             if meta.get("team_id") and meta.get("agent_id") and meta.get("core"):
+                 return {"ok": True, **meta}
+-        except Exception:
+-            pass
++        except Exception as exc:
++            sys.stderr.write(f"[jarvis_kraken_cns] WARN meta_cache_read_failed: {exc}\n")
+ 
+     base_cfg = tencentdb_client.load_config()
+     user_id = str(base_cfg["user_id"])
+ 
+-    # 1. Find or create `Jarvis discord kraken CNS` team (also adopt/rename legacy `Jarvis Discord Kraken`)
+     team_id = ""
+     listed = _post_tdai(base_cfg, "/v3/meta/team/list", {"user_id": user_id})
+     d = listed.get("data") or {}
+@@ -95,8 +105,8 @@
+                         "/v3/meta/team/update",
+                         {"team_id": team_id, "owner_user_id": user_id, "name": KRAKEN_TEAM_NAME},
+                     )
+-                except Exception:
+-                    pass
++                except Exception as exc:
++                    sys.stderr.write(f"[jarvis_kraken_cns] WARN team_rename_failed: {exc}\n")
+             break
+ 
+     if not team_id:
+@@ -114,7 +124,6 @@
+         if not team_id:
+             return {"ok": False, "error": f"TDAI_TEAM_CREATE_FAILED: {str(created)[:300]}"}
+ 
+-    # 2. Find or create shared CNS agent `Jarvis Discord Kraken CNS`
+     agent_id = ""
+     alisted = _post_tdai(
+         base_cfg,
+@@ -164,11 +173,11 @@
+ 
+ 
+ def write_cns_event(source: str, ticket_id: str, text: str, tags: str = "") -> dict[str, Any]:
+-    """Store a concise CNS sync event in the dedicated `Jarvis Discord Kraken` TDAI team."""
++    """Store a concise CNS sync event in the dedicated `Jarvis discord kraken CNS` TDAI team."""
+     meta = ensure_kraken_team()
+     if not meta.get("ok"):
+         return meta
+-    clean = tencentdb_client.redact(text)[:1800]
++    clean = _scrub(text)[:1800]
+     tag_list = [t.strip() for t in f"kraken_cns,{source},{ticket_id},{tags}".split(",") if t.strip()]
+     msg_content = f"[{_now_iso()} | src={source} | ticket={ticket_id} | tags={','.join(tag_list)}]\n{clean}"
+     day_bucket = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+@@ -177,12 +186,7 @@
+         "agent_id": meta["agent_id"],
+         "user_id": meta["user_id"],
+         "session_id": f"kraken-cns-{meta['team_id']}-{day_bucket}",
+-        "messages": [
+-            {
+-                "role": "assistant",
+-                "content": msg_content,
+-            }
+-        ],
++        "messages": [{"role": "assistant", "content": msg_content}],
+     }
+     resp = _post_tdai(meta, "/v3/conversation/add", payload, timeout=10.0)
+     data = resp.get("data") or {}
+@@ -199,11 +203,12 @@
+ 
+ 
+ def read_cns_context(query: str, limit: int = 6) -> dict[str, Any]:
+-    """Recall shared swarm context from `Jarvis Discord Kraken` TDAI team + recent tentacle-sync.jsonl."""
++    """Recall shared swarm context from `Jarvis discord kraken CNS` TDAI team + recent tentacle-sync.jsonl."""
+     meta = ensure_kraken_team()
+     tdai_items: list[str] = []
+     if meta.get("ok"):
+         q = (query or "recent kraken discord swarm tasks")[:400]
++
+         def _search_ep(ep: str) -> list[str]:
+             out: list[str] = []
+             try:
+@@ -240,13 +245,20 @@
+     if SYNC_JSONL_PATH.is_file():
+         try:
+             lines = SYNC_JSONL_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]
+-            for ln in lines:
++        except OSError as exc:
++            sys.stderr.write(f"[jarvis_kraken_cns] WARN sync_jsonl_read_failed: {exc}\n")
++            lines = []
++        for idx, ln in enumerate(lines, start=1):
++            if not ln.strip():
++                continue
++            try:
+                 rec = json.loads(ln)
+-                recent_jsonl.append(
+-                    f"- {rec.get('at','?')} ticket={rec.get('ticket_id','?')} model={rec.get('model','?')} resolved={rec.get('resolved')} :: {str(rec.get('summary',''))[:220]}"
+-                )
+-        except Exception:
+-            pass
++            except json.JSONDecodeError as exc:
++                sys.stderr.write(f"[jarvis_kraken_cns] WARN sync_jsonl_corrupt_line_{idx}: {exc}\n")
++                continue
++            recent_jsonl.append(
++                f"- {rec.get('at','?')} ticket={rec.get('ticket_id','?')} model={rec.get('model','?')} resolved={rec.get('resolved')} :: {str(rec.get('summary',''))[:220]}"
++            )
+     blocks: list[str] = []
+     if tdai_items:
+         blocks.append("TDAI TEAM `Jarvis Discord Kraken`:\n" + "\n".join(f"- {x}" for x in tdai_items))
+@@ -289,4 +301,4 @@
+ 
+ 
+ if __name__ == "__main__":
+-    raise SystemExit(main())
+\ No newline at end of file
++    raise SystemExit(main())

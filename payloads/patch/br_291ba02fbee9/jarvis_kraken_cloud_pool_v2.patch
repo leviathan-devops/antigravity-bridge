@@ -1,0 +1,2152 @@
+--- /home/antigravity/workspace/tentacle-2/kraken_overhaul/host_ro/jarvis_kraken_cloud_pool.py	2026-12-27 15:21:42.304935730 +0000
++++ /home/antigravity/workspace/tentacle-2/kraken_overhaul/jarvis_kraken_cloud_pool.py	2026-12-27 15:28:16.880360204 +0000
+@@ -1,34 +1,28 @@
+ #!/usr/bin/env python3
+-"""jarvis_kraken_cloud_pool.py — 8-Arm Persistent Cloud-Only JAM-AGY v3 Kraken Octopus Pool.
++"""jarvis_kraken_cloud_pool.py — Octopus-Biology Multi-Agent Async Kraken Pool v2.0.
+ 
+-Operator Ruling (dc_1798298861744_3544, 2026-12-26):
+-  1. 100% CLOUD-ONLY TENTACLES: Every AGY Kraken tentacle runs on a free 4 vCPU / 15.64 GiB
+-     Google Antigravity Cloud VM via JAM-AGY v3 (`agy --remote-agent`). Zero local tentacles.
+-  2. EXACTLY 8 PERSISTENT DURABLE TENTACLES (`Tentacle #1` .. `Tentacle #8`):
+-     Fixed 8-arm octopus roster (NEVER 400 ephemeral agents). Reused across tickets via
+-     `cloud_steer(..., use_cli_resume=True)` inside dedicated Jarvis Discord folders:
+-     `/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/tentacles/tentacle-1..8/`.
+-  3. TWO-STAGE PARAGON MECHA BRAIN ROUTING (`:8090` `gemini-decision-2`, ZERO regexes):
+-     - Stage 1 (Semantic Override — FIRST): Batched `:8090` `noul` score against each tentacle's
+-       durable `ownership_summary` (`p_match >= 0.65`). If relevant to Tentacle #K, route to #K
+-       EVEN IF #K IS BUSY (enqueue on #K's dedicated per-tentacle queue; do NOT spill to free #N).
+-     - Stage 2 (Default Fallback — Lowest-Number FREE): Pick the lowest-numbered IDLE tentacle
+-       (`#1 -> #2 -> #3 -> ... -> #8`). Only advance past N if `1..N` are BUSY.
+-  4. PER-TENTACLE DURABLE MEMORY & JOURNALING:
+-     - Dedicated Brain-1 TDAI agent (`Tentacle #1` .. `Tentacle #8`) inside team
+-       `Jarvis discord kraken CNS` (`team-x090sbkixx`).
+-     - Dedicated macro journal slug `jarvis-tentacle-<N>-context` (`/update-journal`) +
+-       pre-compaction/post-ticket delta flush + weekly automated distillation into TDAI.
+-
+-CLI:
+-  jarvis_kraken_cloud_pool.py init-roster
+-  jarvis_kraken_cloud_pool.py status
+-  jarvis_kraken_cloud_pool.py route --ticket-id <id> --text <text>
+-  jarvis_kraken_cloud_pool.py run --ticket-id <id> --ticket-file <path> [--tier light|medium] [--effort high] [--dry-run]
++Architecture (Central Brain / Brachial Nerve Ring / 8 Autonomous Peripheral Arms):
++  1. Central Brain (Primary Neon): policy, sealed PRs, strictly Primary-locked edits.
++  2. Brachial Nerve Ring (kraken_octopus_core + Paragon :8090 + CNS):
++     - Batched :8090 `noul` semantic routing over structured `ownership_record`
++       (repos, branches, tickets, work summaries — ZERO timestamp noise, ZERO regexes).
++     - Exact affinity order: explicit pin > same ticket > same git repo/branch > Paragon p>=0.65.
++     - Fair least-used idle desk fallback (`select_fair_idle_slot` — kills #1/#2 skew!).
++     - Cross-tier surge spillover when requested tier is saturated (never downgrades medium->light).
++     - Atomic SQLite CAS ticket lease (`cas_claim_ticket`) — kills double-runs (dc_7432).
++     - Lossless 5-Brain Handoff Manifest v2 (parallel B1/B2/B3/B4/P5 hydration, zero 2K/6.5K chops).
++     - Zero `force_steal=True` / `force=True` Fabric overrides.
++     - Zero silent `except: pass` swallows (loud `TelemetryLog` JSONL + stderr).
++  3. 8 Persistent Cloud Arms (`Tentacle #1..#8`, 6 light + 2 medium):
++     - True async parallel multi-ticket fan-out (`run-batch` / `drain-queues` via ThreadPoolExecutor).
++     - Crash-safe per-arm queues (failures never orphan queued tickets).
++     - Unified `{body, attachments[], journal_delta, decision_proposals[]}` delivery
++       with auto-chunking (`<=1900c`) and RFC 7578 multipart file uploads.
+ """
+ from __future__ import annotations
+ 
+ import argparse
++import concurrent.futures
+ import fcntl
+ import json
+ import os
+@@ -42,24 +36,48 @@
+ from pathlib import Path
+ from typing import Any, Iterator
+ 
++HERE = Path(__file__).resolve().parent
++if str(HERE) not in sys.path:
++    sys.path.insert(0, str(HERE))
++
+ CF_ROOT = Path("/home/leviathan/JARVIS_WORKSPACE/Antigravity/repos/antigravity-cloud-factory")
+-if str(CF_ROOT) not in sys.path:
++if CF_ROOT.is_dir() and str(CF_ROOT) not in sys.path:
+     sys.path.insert(0, str(CF_ROOT))
+ 
+ LOCAL_BIN = "/home/leviathan/.local/bin"
+-if LOCAL_BIN not in sys.path:
++if Path(LOCAL_BIN).is_dir() and LOCAL_BIN not in sys.path:
+     sys.path.insert(0, LOCAL_BIN)
+ 
+-from orchestrator import DEFAULT_PROJECT, cloud_fleet, cloud_steer, resolve_model_tier, spawn_worker  # noqa: E402
+-from orchestrator.jam_agy_runtime import http_json, resolve_connection  # noqa: E402
+-import jarvis_kraken_cns as cns  # noqa: E402
++import kraken_octopus_core as core  # noqa: E402
++
++TELEMETRY = core.TelemetryLog()
++
++try:
++    from orchestrator import DEFAULT_PROJECT, cloud_fleet, cloud_steer, resolve_model_tier, spawn_worker  # noqa: E402
++    from orchestrator.jam_agy_runtime import http_json, resolve_connection  # noqa: E402
++except Exception as _orch_exc:
++    TELEMETRY.emit("init", "ORCHESTRATOR_UNAVAILABLE", str(_orch_exc), level="WARN")
++    DEFAULT_PROJECT = ""
++    cloud_fleet = None  # type: ignore[assignment]
++    cloud_steer = None  # type: ignore[assignment]
++    resolve_model_tier = None  # type: ignore[assignment]
++    spawn_worker = None  # type: ignore[assignment]
++    http_json = None  # type: ignore[assignment]
++    resolve_connection = None  # type: ignore[assignment]
++
++try:
++    import jarvis_kraken_cns as cns  # noqa: E402
++except Exception as _cns_exc:
++    TELEMETRY.emit("init", "CNS_MODULE_UNAVAILABLE", str(_cns_exc), level="WARN")
++    cns = None  # type: ignore[assignment]
+ 
+ FABRIC_DIR = "/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/packages/discord-context-fabric"
+-if FABRIC_DIR not in sys.path:
++if Path(FABRIC_DIR).is_dir() and FABRIC_DIR not in sys.path:
+     sys.path.insert(0, FABRIC_DIR)
+ try:
+     import fabric_core as _fabric  # noqa: E402
+-except Exception:
++except Exception as _fab_exc:
++    TELEMETRY.emit("init", "FABRIC_MODULE_UNAVAILABLE", str(_fab_exc), level="WARN")
+     _fabric = None  # type: ignore[assignment]
+ 
+ POOL_STATE_PATH = Path(
+@@ -70,22 +88,56 @@
+ ).expanduser()
+ POOL_LOCK_PATH = POOL_STATE_PATH.with_suffix(".lock")
+ MAX_CLOUD_COWORKERS = int(os.environ.get("JARVIS_MAX_CLOUD_COWORKERS", "8"))
+-TENTACLES_ROOT = Path("/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/tentacles")
+-DEFAULT_TICKETS_DB = Path("/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/packages/discord-ticket-phone/discord-tickets.sqlite")
+-DEFAULT_TOKEN_FILE = Path("/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/config/.discord-token")
+-DEFAULT_SYNC_FILE = Path("/home/leviathan/.omp/run/jarvis-inbox/tentacle-sync.jsonl")
++TENTACLES_ROOT = Path(
++    os.environ.get(
++        "JARVIS_TENTACLES_ROOT",
++        "/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/tentacles",
++    )
++).expanduser()
++DEFAULT_TICKETS_DB = Path(
++    os.environ.get(
++        "JARVIS_TICKETS_DB",
++        "/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/packages/discord-ticket-phone/discord-tickets.sqlite",
++    )
++).expanduser()
++DEFAULT_TOKEN_FILE = Path(
++    os.environ.get(
++        "JARVIS_DISCORD_TOKEN_FILE",
++        "/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/config/.discord-token",
++    )
++).expanduser()
++DEFAULT_SYNC_FILE = Path(
++    os.environ.get(
++        "JARVIS_TENTACLE_SYNC_FILE",
++        "/home/leviathan/.omp/run/jarvis-inbox/tentacle-sync.jsonl",
++    )
++).expanduser()
++DISCORD_API_BASE = os.environ.get("JARVIS_DISCORD_API_BASE", "https://discord.com/api/v10").rstrip("/")
+ SOPK_URL = os.environ.get("JEV_JUDGE_URL", "http://127.0.0.1:8090/v1/systemone")
+ SEMANTIC_MATCH_THRESHOLD = float(os.environ.get("JARVIS_TENTACLE_SEMANTIC_THRESHOLD", "0.65"))
+-JARVIS_DISCORD_CLOUD_PROJECT_ID = "ee8e30d2-3918-476a-824f-c563e36baab7"  # Dedicated AGY Remote Project: "Jarvis Discord"
++JARVIS_DISCORD_CLOUD_PROJECT_ID = "ee8e30d2-3918-476a-824f-c563e36baab7"
+ CLOUD_PROJECT_ID = os.environ.get("JARVIS_CLOUD_PROJECT_ID", JARVIS_DISCORD_CLOUD_PROJECT_ID)
+-COWORKER_BUSY_STALE_SEC = 1800  # only reclaim busy slot if collector PID is dead or genuinely orphaned >30m
+-DEFAULT_IDLE_STALE_SEC = int(os.environ.get("JARVIS_CLOUD_IDLE_STALE_SEC", "1800"))  # 30m dead-silence floor (0 activity/heartbeat)
+-LIVENESS_PROBE_INTERVAL_SEC = 60.0  # check live DO fleet + /intercom/sessions heartbeat every 60s when quiet
+-HEARTBEAT_FRESH_SEC = 600.0  # Cloud VM heartbeat within 10m proves worker is actively alive -> reset idle clock
++COWORKER_BUSY_STALE_SEC = 1800
++DEFAULT_IDLE_STALE_SEC = int(os.environ.get("JARVIS_CLOUD_IDLE_STALE_SEC", "1800"))
++LIVENESS_PROBE_INTERVAL_SEC = 60.0
++HEARTBEAT_FRESH_SEC = 600.0
++ALLOW_TIER_SPILL = os.environ.get("JARVIS_ALLOW_TIER_SPILL", "1") != "0"
+ 
+ 
+ def _now_iso() -> str:
+-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
++    return core.now_iso()
++
++
++def _allowed_upload_roots() -> tuple[Path, ...]:
++    raw = os.environ.get("JARVIS_UPLOAD_ROOTS", "").strip()
++    if raw:
++        return tuple(Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip())
++    return (
++        TENTACLES_ROOT,
++        Path("/home/leviathan/JARVIS_WORKSPACE/Shared_Workspace/JARVIS_DISCORD/state/downloads"),
++        Path("/home/leviathan/JARVIS_WORKSPACE/Antigravity/reports"),
++        Path("/tmp/kraken-uploads"),
++    )
+ 
+ 
+ @contextmanager
+@@ -100,11 +152,6 @@
+ 
+ 
+ def _default_tier_for_slot(idx: int) -> tuple[str, str]:
+-    """IT-Department 8-Arm Topology (dc_1798298545694_4078):
+-      #1..#4 : Light Tier (primary front-line, takes most day-to-day work)
+-      #5..#6 : Light Tier (overflow front-line)
+-      #7..#8 : Medium Tier (senior specialists, ready when delegated)
+-    """
+     if idx <= 4:
+         return "light", "primary_frontline"
+     if idx <= 6:
+@@ -132,11 +179,16 @@
+         "model": "",
+         "state": "IDLE",
+         "current_ticket_id": "",
++        "current_repo_key": "",
++        "current_branch": "",
+         "busy_since_ts": 0,
++        "collector_pid": 0,
+         "queue": [],
+         "channels": [],
++        "ownership_record": {"repos": [], "branches": [], "channels": [], "tickets": [], "summaries": []},
+         "ownership_summary": "",
+         "recent_tickets": [],
++        "active_branches": {},
+         "tickets_handled": 0,
+         "created_at": _now_iso(),
+         "last_used_at": "",
+@@ -144,7 +196,6 @@
+ 
+ 
+ def _normalize_roster(data: dict[str, Any]) -> dict[str, Any]:
+-    """Ensure exact fixed 8-tentacle IT-department roster (`#1..#6` light, `#7..#8` medium)."""
+     prev_schema = int(data.get("schema_version") or 0)
+     existing_by_idx: dict[int, dict[str, Any]] = {}
+     for cw in data.get("coworkers", []) if isinstance(data.get("coworkers"), list) else []:
+@@ -168,33 +219,38 @@
+                 "model",
+                 "state",
+                 "current_ticket_id",
++                "current_repo_key",
++                "current_branch",
+                 "busy_since_ts",
++                "collector_pid",
+                 "queue",
+                 "channels",
++                "ownership_record",
+                 "ownership_summary",
+                 "recent_tickets",
++                "active_branches",
+                 "tickets_handled",
+                 "created_at",
+                 "last_used_at",
+             ):
+                 if k in prev and prev[k] is not None:
+                     base[k] = prev[k]
+-        # Upgrade v2 -> v3: apply 6-light (#1..#6) + 2-medium (#7..#8) IT-department roster & default effort high
+         if prev_schema < 3:
+             def_tier, def_band = _default_tier_for_slot(idx)
+             base["tier"] = def_tier
+             base["role_band"] = def_band
+             base["effort"] = "high"
+-        if not isinstance(base.get("queue"), list):
+-            base["queue"] = []
+-        if not isinstance(base.get("recent_tickets"), list):
+-            base["recent_tickets"] = []
+-        if not isinstance(base.get("channels"), list):
+-            base["channels"] = []
++        if not isinstance(base.get("ownership_record"), dict):
++            base["ownership_record"] = {"repos": [], "branches": [], "channels": [], "tickets": [], "summaries": []}
++        if not isinstance(base.get("active_branches"), dict):
++            base["active_branches"] = {}
++        for lk in ("queue", "recent_tickets", "channels"):
++            if not isinstance(base.get(lk), list):
++                base[lk] = []
+         slots.append(base)
+     return {
+-        "schema_version": 3,
+-        "backend": "jam-agy-v3-cloud-only",
++        "schema_version": 4,
++        "backend": "jam-agy-v3-cloud-only-octopus-cns-v2",
+         "topology": "6-light(#1..#6) + 2-medium(#7..#8)",
+         "project_folder": str(TENTACLES_ROOT),
+         "cloud_project_id": CLOUD_PROJECT_ID,
+@@ -212,8 +268,9 @@
+         d = json.loads(POOL_STATE_PATH.read_text(encoding="utf-8"))
+         if isinstance(d, dict):
+             return _normalize_roster(d)
+-    except Exception:
+-        pass
++        TELEMETRY.emit("pool_state", "INVALID_POOL_SCHEMA", f"Expected dict, got {type(d).__name__}")
++    except Exception as exc:
++        TELEMETRY.emit("pool_state", "POOL_LOAD_FAILED", str(exc))
+     return _normalize_roster({})
+ 
+ 
+@@ -227,9 +284,11 @@
+ 
+ 
+ def _ensure_tentacle_tdai_agents() -> dict[int, str]:
+-    """Idempotently ensure dedicated TDAI agents `Tentacle #1`..`Tentacle #8` exist inside `Jarvis discord kraken CNS`."""
++    if cns is None:
++        return {}
+     meta = cns.ensure_kraken_team()
+     if not meta.get("ok"):
++        TELEMETRY.emit("tdai", "TEAM_ENSURE_FAILED", str(meta.get("error") or meta))
+         return {}
+     existing: dict[str, str] = {}
+     try:
+@@ -240,15 +299,14 @@
+             timeout=10.0,
+         )
+         ad = alisted.get("data") or {}
+-        agents = ad.get("agents") or ad.get("items") or ad.get("list") or []
+-        for a in agents:
++        for a in (ad.get("agents") or ad.get("items") or ad.get("list") or []):
+             if isinstance(a, dict):
+                 nm = str(a.get("name") or "").strip().lower()
+                 aid = str(a.get("agent_id") or a.get("id") or "")
+                 if nm and aid:
+                     existing[nm] = aid
+     except Exception as exc:
+-        sys.stderr.write(f"[jarvis_kraken_cloud_pool] WARN agent/list failed: {exc}\n")
++        TELEMETRY.emit("tdai", "AGENT_LIST_FAILED", str(exc))
+ 
+     resolved: dict[int, str] = {}
+     for idx in range(1, MAX_CLOUD_COWORKERS + 1):
+@@ -263,24 +321,20 @@
+                         "team_id": meta["team_id"],
+                         "name": name,
+                         "owner_user_id": meta["user_id"],
+-                        "description": (
+-                            f"Dedicated durable Brain-1 memory for persistent JAM-AGY v3 Cloud {name} "
+-                            f"(journal: antigravity/jarvis-tentacle-{idx}-context)."
+-                        ),
++                        "description": f"Dedicated Brain-1 memory for Cloud {name} (journal: antigravity/jarvis-tentacle-{idx}-context).",
+                     },
+                     timeout=10.0,
+                 )
+                 acd = created.get("data") or {}
+                 aid = str(acd.get("agent_id") or acd.get("id") or "")
+             except Exception as exc:
+-                sys.stderr.write(f"[jarvis_kraken_cloud_pool] WARN agent/create {name} failed: {exc}\n")
++                TELEMETRY.emit("tdai", "AGENT_CREATE_FAILED", f"{name}: {exc}")
+         if aid:
+             resolved[idx] = aid
+     return resolved
+ 
+ 
+ def init_roster() -> dict[str, Any]:
+-    """Initialize all 8 durable cloud tentacle slots, folders, and dedicated TDAI agents."""
+     tdai_map = _ensure_tentacle_tdai_agents()
+     with _pool_lock():
+         data = _load_pool_unlocked()
+@@ -290,15 +344,14 @@
+                 cw["tdai_agent_id"] = tdai_map[idx]
+             ws = Path(cw["workspace"])
+             ws.mkdir(parents=True, exist_ok=True)
+-            readme = ws / "TENTACLE.json"
+-            readme.write_text(
++            (ws / "TENTACLE.json").write_text(
+                 json.dumps(
+                     {
+                         "name": cw["name"],
+                         "worker_id": cw["worker_id"],
+                         "tdai_agent_id": cw["tdai_agent_id"],
+                         "journal_slug": cw["journal_slug"],
+-                        "backend": "jam-agy-v3-cloud-only",
++                        "backend": "jam-agy-v3-cloud-only-octopus-cns-v2",
+                         "updated_at": _now_iso(),
+                     },
+                     indent=2,
+@@ -317,7 +370,6 @@
+                 "name": cw["name"],
+                 "worker_id": cw["worker_id"],
+                 "tdai_agent_id": cw["tdai_agent_id"],
+-                "workspace": cw["workspace"],
+                 "journal_slug": cw["journal_slug"],
+                 "state": cw["state"],
+                 "queue_depth": len(cw.get("queue") or []),
+@@ -328,23 +380,20 @@
+ 
+ 
+ def _write_tentacle_tdai(agent_id: str, tentacle_name: str, ticket_id: str, text: str) -> dict[str, Any]:
+-    """Persist durable memory directly into a tentacle's dedicated TDAI agent."""
++    if cns is None:
++        return {"ok": False, "code": "CNS_UNAVAILABLE"}
+     meta = cns.ensure_kraken_team()
+     if not meta.get("ok"):
+         return meta
+     target_agent = agent_id or meta["agent_id"]
+     day_bucket = datetime.now(timezone.utc).strftime("%Y-%m-%d")
++    clean = core.redact_secrets(text)[:1800]
+     payload = {
+         "team_id": meta["team_id"],
+         "agent_id": target_agent,
+         "user_id": meta["user_id"],
+         "session_id": f"tentacle-mem-{target_agent}-{day_bucket}",
+-        "messages": [
+-            {
+-                "role": "assistant",
+-                "content": f"[{_now_iso()} | {tentacle_name} | ticket={ticket_id}]\n{text[:1800]}",
+-            }
+-        ],
++        "messages": [{"role": "assistant", "content": f"[{_now_iso()} | {tentacle_name} | ticket={ticket_id}]\n{clean}"}],
+     }
+     try:
+         resp = cns._post_tdai(meta, "/v3/conversation/add", payload, timeout=8.0)
+@@ -352,12 +401,12 @@
+         ids = d.get("accepted_ids") or d.get("message_ids") or []
+         return {"ok": bool(resp.get("code") in (0, 200, None)), "agent_id": target_agent, "accepted_ids": ids}
+     except Exception as exc:
++        TELEMETRY.emit("tdai", "WRITE_FAILED", str(exc), ticket_id=ticket_id, worker_id=tentacle_name)
+         return {"ok": False, "agent_id": target_agent, "error": str(exc)}
+ 
+ 
+-def _read_tentacle_tdai(agent_id: str, query: str, limit: int = 5) -> str:
+-    """Recall durable memory from a tentacle's dedicated TDAI agent."""
+-    if not agent_id:
++def _read_tentacle_tdai(agent_id: str, query: str, limit: int = 8) -> str:
++    if not agent_id or cns is None:
+         return ""
+     meta = cns.ensure_kraken_team()
+     if not meta.get("ok"):
+@@ -373,7 +422,7 @@
+                 "query": (query or "durable ownership and recent work")[:400],
+                 "limit": limit,
+             },
+-            timeout=3.5,
++            timeout=4.0,
+         )
+         rows = (resp.get("data") or {}).get("items") or (resp.get("data") or {}).get("messages") or []
+         items = []
+@@ -381,52 +430,55 @@
+             if isinstance(r, dict):
+                 txt = str(r.get("content") or r.get("memory") or r.get("text") or "").strip()
+                 if txt:
+-                    items.append(f"- {txt[:320]}")
++                    items.append(f"- {txt[:600]}")
+         return "\n".join(items)
+-    except Exception:
++    except Exception as exc:
++        TELEMETRY.emit("tdai", "READ_FAILED", str(exc), worker_id=agent_id)
+         return ""
+ 
+ 
+ def _score_semantic_ownership_paragon(ticket_id: str, ticket_text: str, coworkers: list[dict[str, Any]]) -> dict[str, Any]:
+-    """Stage 1 Paragon Mecha Brain (:8090) batched semantic relevance matcher across owned tentacles (ZERO regexes)."""
+-    owned = [cw for cw in coworkers if str(cw.get("ownership_summary") or "").strip()]
++    """Batched Paragon Mecha Core (:8090) noul matcher over clean structured ownership (ZERO regexes)."""
++    owned = []
++    for cw in coworkers:
++        rec = cw.get("ownership_record") or {}
++        summary = core.format_ownership_summary(rec) or str(cw.get("ownership_summary") or "").strip()
++        if summary:
++            owned.append((cw, summary))
+     if not owned:
+         return {"ok": True, "stage": "no_owned_tentacles", "scores": {}, "best_index": None, "best_score": 0.0}
+ 
+     roster_lines = []
+     questions: dict[str, Any] = {}
+-    for cw in owned:
++    for cw, summary in owned:
+         idx = int(cw["index"])
+         state = cw.get("state", "IDLE")
+-        summary = str(cw.get("ownership_summary") or "").strip()[:450]
+-        roster_lines.append(f"Tentacle #{idx} (state={state}): {summary}")
++        roster_lines.append(f"Tentacle #{idx} (tier={cw.get('tier','light')}, state={state}, handled={cw.get('tickets_handled',0)}): {summary[:600]}")
+         questions[f"match_t{idx}"] = {
+             "type": "noul",
+             "instructions": (
+-                f"Is the INCOMING TICKET semantically part of Tentacle #{idx}'s durable project/domain "
++                f"Is the INCOMING TICKET semantically part of Tentacle #{idx}'s durable repo/domain "
+                 f"ownership scope or a direct follow-up to Tentacle #{idx}'s prior work?"
+             ),
+             "criteria": {
+-                "true": f"incoming ticket clearly belongs to Tentacle #{idx}'s specific domain, codebase, tool, or ongoing workstream shown in the roster",
+-                "false": f"incoming ticket is an unrelated topic or clearly belongs to a different tentacle/project than Tentacle #{idx}",
++                "true": f"clearly continues Tentacle #{idx}'s repo, branch, tool, or ongoing workstream",
++                "false": f"unrelated topic or better handled by a different tentacle",
+             },
+         }
+ 
+     state_text = (
+-        f"PARAGON_OCTOPUS_STAGE1_SEMANTIC_ROUTER\n"
+-        f"DURABLE TENTACLE OWNERSHIP ROSTER:\n"
++        "PARAGON_OCTOPUS_STAGE1_SEMANTIC_ROUTER_V2\n"
++        "DURABLE ARM OWNERSHIP ROSTER:\n"
+         + "\n".join(roster_lines)
+-        + f"\n\nINCOMING TICKET ({ticket_id}):\n{ticket_text[:3500]}"
++        + f"\n\nINCOMING TICKET ({ticket_id}):\n{ticket_text[:4500]}"
+     )
+-
+     req_payload: dict[str, Any] = {"state": state_text, "questions": questions}
+     req_model = os.environ.get("JEV_JUDGE_MODEL", "").strip()
+     if req_model:
+         req_payload["model"] = req_model
+-    body = json.dumps(req_payload).encode("utf-8")
+     req = urllib.request.Request(
+         SOPK_URL,
+-        data=body,
++        data=json.dumps(req_payload).encode("utf-8"),
+         headers={"Content-Type": "application/json"},
+         method="POST",
+     )
+@@ -435,7 +487,7 @@
+             data = json.loads(resp.read().decode("utf-8", errors="replace"))
+         answers = data.get("answers") or {}
+         scores: dict[int, float] = {}
+-        for cw in owned:
++        for cw, _ in owned:
+             idx = int(cw["index"])
+             ans = answers.get(f"match_t{idx}") or {}
+             p = ans.get("noul")
+@@ -443,8 +495,11 @@
+                 scores[idx] = round(float(p), 4)
+         if not scores:
+             return {"ok": True, "stage": "no_scores", "scores": {}, "best_index": None, "best_score": 0.0}
+-        # Highest semantic score wins; tie-break by lowest tentacle number
+-        best_idx, best_score = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[0]
++        by_idx = {int(cw["index"]): cw for cw, _ in owned}
++        best_idx, best_score = sorted(
++            scores.items(),
++            key=lambda kv: (-kv[1], 0 if by_idx[kv[0]].get("state") == "IDLE" else 1, int(by_idx[kv[0]].get("tickets_handled") or 0), kv[0]),
++        )[0]
+         return {
+             "ok": True,
+             "stage": "scored",
+@@ -453,6 +508,7 @@
+             "best_score": best_score,
+         }
+     except Exception as exc:
++        TELEMETRY.emit("paragon", "STAGE1_ROUTER_ERROR", str(exc), ticket_id=ticket_id)
+         return {"ok": False, "stage": "paragon_error", "error": str(exc), "scores": {}, "best_index": None, "best_score": 0.0}
+ 
+ 
+@@ -461,84 +517,101 @@
+     ticket_text: str,
+     coworkers: list[dict[str, Any]],
+     requested_tier: str = "light",
++    *,
++    repo_key: str = "",
+ ) -> dict[str, Any]:
+-    """Two-Stage Tier-Aware IT-Department Routing Law:
+-      Pool split: `#1..#6` = light tier (`#1..#4` primary front-line, `#5..#6` overflow), `#7..#8` = medium tier.
+-      Stage 1 (Override): Paragon Mecha Brain (:8090) semantic ownership match >= 0.65 -> pin to #K ONLY if IDLE,
+-                          same reopened ticket_id, or zero IDLE siblings remain in the tier.
+-      Stage 2 (Default):  Lowest-numbered IDLE tentacle in requested tier (`#1..#6` for light, `#7..#8` for medium).
++    """Octopus-Biology Multi-Stage Router:
++      0. Sticky Exact Affinity: same `current_ticket_id` OR BUSY arm holding exact `repo_key` (git collision lock!).
++      1. Paragon :8090 Semantic Override (`p >= 0.65`) — queues on busy owner ONLY if same ticket/repo or no idle sibling.
++      2. Fair Least-Used Idle Desk (`select_fair_idle_slot`) — kills #1/#2 skew!
++      3. Cross-Tier Surge Spillover (light -> idle medium when all light arms are busy; never downgrades medium->light).
++      4. Shortest-Queue Fallback across eligible arms.
+     """
+     norm_tier = "medium" if str(requested_tier or "light").strip().lower() == "medium" else "light"
+-    tier_pool = [cw for cw in coworkers if str(cw.get("tier") or "light").lower() == norm_tier]
+-    if not tier_pool:
+-        tier_pool = list(coworkers)
++    detected_repo = (repo_key or "").strip() or core.detect_repo_key(ticket_text)
++    tier_pool = [cw for cw in coworkers if str(cw.get("tier") or "light").lower() == norm_tier] or list(coworkers)
+ 
++    def _mk(cw: dict[str, Any], stage: str, reason: str, sem_score: float = 0.0, all_scores: dict[str, Any] | None = None) -> dict[str, Any]:
++        will_q = cw.get("state") == "BUSY"
++        gp = core.plan_git_branch(int(cw["index"]), ticket_id, ticket_text, explicit_repo=detected_repo)
++        return {
++            "ok": True,
++            "stage": stage,
++            "requested_tier": norm_tier,
++            "index": int(cw["index"]),
++            "name": cw["name"],
++            "tier": cw.get("tier", norm_tier),
++            "role_band": cw.get("role_band", ""),
++            "worker_id": cw["worker_id"],
++            "was_busy": will_q,
++            "will_queue": will_q,
++            "semantic_score": sem_score,
++            "all_scores": all_scores or {},
++            "git_plan": gp,
++            "reason": reason,
++        }
++
++    # Stage 0a: Same ticket already live on an arm (dedup/reopen continuity)
++    for cw in coworkers:
++        if cw.get("state") == "BUSY" and str(cw.get("current_ticket_id") or "") == ticket_id:
++            return _mk(cw, "stage0_same_ticket", f"Ticket already active on {cw['name']}")
++
++    # Stage 0b: Git repo collision guard — serialize same repo behind the busy owner arm
++    if detected_repo:
++        for cw in coworkers:
++            if cw.get("state") == "BUSY" and str(cw.get("current_repo_key") or "") == detected_repo:
++                return _mk(cw, "stage0_repo_lock_serialize", f"Git repo `{detected_repo}` locked on {cw['name']} — queued to prevent merge collision")
++
++    # Stage 1: Paragon :8090 semantic ownership match
+     sem = _score_semantic_ownership_paragon(ticket_id, ticket_text, tier_pool)
+     best_idx = sem.get("best_index")
+     best_score = float(sem.get("best_score") or 0.0)
+     if best_idx is not None and best_score >= SEMANTIC_MATCH_THRESHOLD:
+         target = next(cw for cw in tier_pool if int(cw["index"]) == int(best_idx))
+-        same_ticket = str(target.get("current_ticket_id") or "") == ticket_id
+-        has_idle_sibling = any(cw.get("state", "IDLE") == "IDLE" for cw in tier_pool)
+-        # Never park a new ticket in a busy tentacle's queue while siblings sit IDLE!
+-        if target.get("state") != "BUSY" or same_ticket or not has_idle_sibling:
+-            return {
+-                "ok": True,
+-                "stage": "stage1_semantic_override",
+-                "requested_tier": norm_tier,
+-                "index": int(target["index"]),
+-                "name": target["name"],
+-                "tier": target.get("tier", norm_tier),
+-                "role_band": target.get("role_band", ""),
+-                "worker_id": target["worker_id"],
+-                "was_busy": target.get("state") == "BUSY",
+-                "will_queue": target.get("state") == "BUSY",
+-                "semantic_score": best_score,
+-                "all_scores": sem.get("scores", {}),
+-                "reason": (
+-                    f"Paragon semantic override -> {target['name']} ({target.get('tier', norm_tier)}, p={best_score:.2f} >= {SEMANTIC_MATCH_THRESHOLD:.2f}"
+-                    + (", queued on busy owner" if target.get("state") == "BUSY" else ", immediate")
+-                    + ")"
+-                ),
+-            }
++        has_idle = any(cw.get("state", "IDLE") == "IDLE" for cw in tier_pool)
++        same_repo_owned = bool(detected_repo and detected_repo in (target.get("ownership_record") or {}).get("repos", []))
++        if target.get("state") != "BUSY" or same_repo_owned or not has_idle:
++            return _mk(
++                target,
++                "stage1_paragon_semantic_override",
++                f"Paragon semantic match -> {target['name']} (p={best_score:.2f}" + (", queued" if target.get("state") == "BUSY" else ", immediate") + ")",
++                best_score,
++                sem.get("scores", {}),
++            )
+ 
+-    # Stage 2: Lowest-numbered FREE tentacle in the requested tier (#1..#6 for light, #7..#8 for medium)
+-    ordered = sorted(tier_pool, key=lambda cw: int(cw["index"]))
+-    for cw in ordered:
+-        if cw.get("state", "IDLE") == "IDLE":
+-            return {
+-                "ok": True,
+-                "stage": "stage2_lowest_free",
+-                "requested_tier": norm_tier,
+-                "index": int(cw["index"]),
+-                "name": cw["name"],
+-                "tier": cw.get("tier", norm_tier),
+-                "role_band": cw.get("role_band", ""),
+-                "worker_id": cw["worker_id"],
+-                "was_busy": False,
+-                "will_queue": False,
+-                "semantic_score": best_score,
+-                "all_scores": sem.get("scores", {}),
+-                "reason": f"Lowest-number free {norm_tier} desk -> {cw['name']} ({cw.get('role_band', '')})",
+-            }
++    # Stage 2: Fair least-used IDLE desk in requested tier
++    fair = core.select_fair_idle_slot(tier_pool)
++    if fair is not None:
++        return _mk(
++            fair,
++            "stage2_fair_least_used",
++            f"Fair idle {norm_tier} arm -> {fair['name']} (handled={fair.get('tickets_handled', 0)})",
++            best_score,
++            sem.get("scores", {}),
++        )
+ 
+-    # All desks in tier busy -> queue on lowest-numbered desk in tier with shortest queue
+-    least_loaded = sorted(ordered, key=lambda cw: (len(cw.get("queue") or []), int(cw["index"])))[0]
+-    return {
+-        "ok": True,
+-        "stage": "stage2_all_busy_queue",
+-        "requested_tier": norm_tier,
+-        "index": int(least_loaded["index"]),
+-        "name": least_loaded["name"],
+-        "tier": least_loaded.get("tier", norm_tier),
+-        "role_band": least_loaded.get("role_band", ""),
+-        "worker_id": least_loaded["worker_id"],
+-        "was_busy": True,
+-        "will_queue": True,
+-        "semantic_score": best_score,
+-        "all_scores": sem.get("scores", {}),
+-        "reason": f"All {norm_tier} desks busy -> queued on {least_loaded['name']} (queue={len(least_loaded.get('queue') or []) + 1})",
+-    }
++    # Stage 3: Surge spillover (light -> idle medium ONLY; never downgrade medium -> light)
++    if ALLOW_TIER_SPILL and norm_tier == "light":
++        medium_pool = [cw for cw in coworkers if str(cw.get("tier") or "").lower() == "medium"]
++        spill = core.select_fair_idle_slot(medium_pool)
++        if spill is not None:
++            return _mk(
++                spill,
++                "stage3_surge_spillover_to_medium",
++                f"All light arms busy -> surge spillover to idle {spill['name']} (medium)",
++                best_score,
++                sem.get("scores", {}),
++            )
++
++    # Stage 4: Shortest queue in requested tier
++    least_loaded = sorted(tier_pool, key=lambda cw: (len(cw.get("queue") or []), int(cw.get("tickets_handled") or 0), int(cw["index"])))[0]
++    return _mk(
++        least_loaded,
++        "stage4_all_busy_queue",
++        f"All eligible {norm_tier} arms busy -> queued on {least_loaded['name']} (queue={len(least_loaded.get('queue') or []) + 1})",
++        best_score,
++        sem.get("scores", {}),
++    )
+ 
+ 
+ def _pid_alive(pid: Any) -> bool:
+@@ -549,19 +622,24 @@
+         return False
+ 
+ 
+-def _reclaim_stale_unlocked(coworkers: list[dict[str, Any]], now: float) -> None:
+-    """Reclaim BUSY slots ONLY if the host collector PID died (never evict a live active worker!)."""
++def _reclaim_stale_unlocked(coworkers: list[dict[str, Any]], now: float) -> list[int]:
++    """Reclaim BUSY slots ONLY if collector PID died or exceeded stale floor; returns slots with stranded queues."""
++    stranded_queues: list[int] = []
+     for cw in coworkers:
+-        if cw.get("state") != "BUSY":
+-            continue
+-        cpid = cw.get("collector_pid")
+-        if _pid_alive(cpid):
+-            continue
+-        if cpid or (now - float(cw.get("busy_since_ts") or 0)) > COWORKER_BUSY_STALE_SEC:
+-            cw["state"] = "IDLE"
+-            cw["current_ticket_id"] = ""
+-            cw["busy_since_ts"] = 0
+-            cw["collector_pid"] = 0
++        if cw.get("state") == "BUSY":
++            cpid = cw.get("collector_pid")
++            if _pid_alive(cpid):
++                continue
++            if cpid or (now - float(cw.get("busy_since_ts") or 0)) > COWORKER_BUSY_STALE_SEC:
++                cw["state"] = "IDLE"
++                cw["current_ticket_id"] = ""
++                cw["current_repo_key"] = ""
++                cw["current_branch"] = ""
++                cw["busy_since_ts"] = 0
++                cw["collector_pid"] = 0
++        if cw.get("state") == "IDLE" and (cw.get("queue") or []):
++            stranded_queues.append(int(cw["index"]))
++    return stranded_queues
+ 
+ 
+ def _lookup_ticket_meta(db_path: Path, ticket_id: str) -> dict[str, str]:
+@@ -569,11 +647,13 @@
+         return {}
+     try:
+         con = sqlite3.connect(str(db_path), timeout=3.0)
+-        row = con.execute(
+-            "SELECT channel_id, message_id, COALESCE(channel_name,''), status, COALESCE(response,'') FROM tickets WHERE ticket_id = ?",
+-            (ticket_id,),
+-        ).fetchone()
+-        con.close()
++        try:
++            row = con.execute(
++                "SELECT channel_id, message_id, COALESCE(channel_name,''), status, COALESCE(response,''), COALESCE(response_message_id,'') FROM tickets WHERE ticket_id = ?",
++                (ticket_id,),
++            ).fetchone()
++        finally:
++            con.close()
+         if row:
+             return {
+                 "channel_id": str(row[0] or ""),
+@@ -581,79 +661,101 @@
+                 "channel_name": str(row[2] or ""),
+                 "status": str(row[3] or ""),
+                 "response": str(row[4] or ""),
++                "response_message_id": str(row[5] or ""),
+             }
+-    except Exception:
+-        pass
++    except Exception as exc:
++        TELEMETRY.emit("tickets_db", "LOOKUP_FAILED", str(exc), ticket_id=ticket_id)
+     return {}
+ 
+ 
+-def _post_discord_and_resolve(db_path: Path, ticket_id: str, answer: str) -> dict[str, Any]:
++def _post_discord_and_resolve(db_path: Path, ticket_id: str, raw_answer: str, worker_id: str = "") -> dict[str, Any]:
++    """Deliver unified `{body, attachments[]}` envelope losslessly (auto-chunked + multipart) and resolve atomically."""
+     meta = _lookup_ticket_meta(db_path, ticket_id)
+     if not meta.get("channel_id"):
+         return {"ok": False, "error": f"TICKET_NOT_FOUND:{ticket_id}"}
++    envelope = core.parse_delivery_envelope(raw_answer)
++    body_text = envelope["body"]
+     prev_resp = meta.get("response", "").strip()
+-    if prev_resp and answer.strip() == prev_resp:
++    if prev_resp and body_text and body_text == prev_resp:
+         return {"ok": False, "error": "DUPLICATE_PRIOR_RESPONSE_BLOCKED", "ticket_id": ticket_id}
++
+     tok = DEFAULT_TOKEN_FILE.read_text(encoding="utf-8").strip()
+-    body: dict[str, Any] = {"content": answer[:1950]}
+-    if meta.get("message_id"):
+-        body["message_reference"] = {"message_id": meta["message_id"], "fail_if_not_exists": False}
+-    req = urllib.request.Request(
+-        f"https://discord.com/api/v10/channels/{meta['channel_id']}/messages",
+-        data=json.dumps(body).encode("utf-8"),
+-        headers={
+-            "Authorization": f"Bot {tok}",
+-            "Content-Type": "application/json",
+-            "User-Agent": "DiscordBot (https://discord.com, 1.0)",
+-        },
+-        method="POST",
++    sent = core.deliver_discord_envelope(
++        api_base=DISCORD_API_BASE,
++        bot_token=tok,
++        channel_id=meta["channel_id"],
++        reply_to_msg_id=meta.get("message_id", ""),
++        envelope=envelope,
++        allowed_roots=_allowed_upload_roots(),
++        telemetry=TELEMETRY,
+     )
+-    with urllib.request.urlopen(req, timeout=10.0) as resp:
+-        sent = json.loads(resp.read().decode("utf-8"))
+-    msg_id = str(sent.get("id") or "")
++    if not sent.get("ok"):
++        return sent
++
++    msg_id = str(sent.get("message_id") or "")
+     now = _now_iso()
+-    con = sqlite3.connect(str(db_path), timeout=5.0)
++    con = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+     try:
++        con.execute("BEGIN IMMEDIATE")
++        core.ensure_cas_schema(con)
+         con.execute(
+             "UPDATE tickets SET status='resolved', response=?, resolved_at=?, response_message_id=? WHERE ticket_id=?",
+-            (answer, now, msg_id, ticket_id),
++            (body_text or f"[uploaded {sent.get('attachments_uploaded')}]", now, msg_id, ticket_id),
+         )
+-        if msg_id:
++        for mid in sent.get("message_ids") or [msg_id]:
++            if mid:
++                con.execute(
++                    "INSERT OR REPLACE INTO outbound_messages(message_id, ticket_id, created_at) VALUES(?,?,?)",
++                    (mid, ticket_id, now),
++                )
++        if worker_id:
+             con.execute(
+-                "INSERT OR REPLACE INTO outbound_messages(message_id, ticket_id, created_at) VALUES(?,?,?)",
+-                (msg_id, ticket_id, now),
++                "UPDATE kraken_ticket_leases SET state='RESOLVED', expires_at=? WHERE ticket_id=? AND worker_id=?",
++                (time.time(), ticket_id, worker_id),
+             )
+-        con.commit()
++        con.execute("COMMIT")
++    except sqlite3.Error as exc:
++        try:
++            con.execute("ROLLBACK")
++        except sqlite3.Error as rb_exc:
++            TELEMETRY.emit("tickets_db", "ROLLBACK_FAILED", str(rb_exc), ticket_id=ticket_id)
++        TELEMETRY.emit("tickets_db", "RESOLVE_COMMIT_FAILED", str(exc), ticket_id=ticket_id, worker_id=worker_id)
++        return {"ok": False, "error": f"DB_RESOLVE_FAILED:{exc}", "discord": sent}
+     finally:
+         con.close()
+-    return {"ok": True, "channel_id": meta["channel_id"], "message_id": msg_id}
++    return {**sent, "envelope_structured": envelope["structured"], "body_stored": body_text}
+ 
+ 
+ def _safe_resolve_model(tier: str, effort: str) -> str:
++    if resolve_model_tier is None:
++        return f"{tier}-{effort}"
+     try:
+         return resolve_model_tier(tier, effort=effort)
+-    except Exception:
++    except Exception as exc:
++        TELEMETRY.emit("model_resolver", "RESOLVE_FALLBACK", str(exc), level="WARN")
+         return f"{tier}-{effort}"
+ 
+ 
+ def pool_status() -> dict[str, Any]:
+     with _pool_lock():
+         data = _load_pool_unlocked()
+-        _reclaim_stale_unlocked(data["coworkers"], time.time())
++        stranded = _reclaim_stale_unlocked(data["coworkers"], time.time())
+         _save_pool_unlocked(data)
+     fleet: dict[str, Any] = {}
+-    try:
+-        fleet = cloud_fleet()
+-    except Exception as exc:
+-        fleet = {"ok": False, "error": str(exc)}
++    if cloud_fleet is not None:
++        try:
++            fleet = cloud_fleet()
++        except Exception as exc:
++            TELEMETRY.emit("fleet", "STATUS_QUERY_FAILED", str(exc), level="WARN")
++            fleet = {"ok": False, "error": str(exc)}
+     return {
+         "ok": True,
+-        "backend": "jam-agy-v3-cloud-only",
++        "schema_version": 4,
++        "backend": "jam-agy-v3-cloud-only-octopus-cns-v2",
+         "topology": data.get("topology", "6-light(#1..#6) + 2-medium(#7..#8)"),
+         "max_coworkers": MAX_CLOUD_COWORKERS,
+-        "project_folder": str(TENTACLES_ROOT),
+-        "cloud_project_id": CLOUD_PROJECT_ID,
+-        "semantic_threshold": SEMANTIC_MATCH_THRESHOLD,
++        "stranded_queue_arms": stranded,
++        "telemetry": TELEMETRY.summary(),
+         "coworkers": [
+             {
+                 "index": cw["index"],
+@@ -665,23 +767,20 @@
+                 "worker_id": cw["worker_id"],
+                 "state": cw["state"],
+                 "current_ticket_id": cw["current_ticket_id"],
++                "current_repo_key": cw.get("current_repo_key", ""),
++                "current_branch": cw.get("current_branch", ""),
+                 "queue_depth": len(cw.get("queue") or []),
+-                "tdai_agent_id": cw["tdai_agent_id"],
+-                "conversation_id": cw["conversation_id"],
+-                "journal_slug": cw["journal_slug"],
+                 "tickets_handled": cw["tickets_handled"],
+-                "ownership_summary": cw["ownership_summary"][:200],
++                "journal_slug": cw["journal_slug"],
++                "ownership_repos": (cw.get("ownership_record") or {}).get("repos", []),
+             }
+             for cw in data["coworkers"]
+         ],
+         "jam_agy_fleet_ok": bool(fleet.get("ok")),
+-        "jam_agy_active_count": fleet.get("usage_guard", {}).get("active_count", fleet.get("active_count", 0)),
+-        "jam_agy_do_reachable": fleet.get("usage_guard", {}).get("do_reachable", fleet.get("do_reachable")),
+     }
+ 
+ 
+ def configure_tentacle(index: int, *, tier: str | None = None, effort: str | None = None) -> dict[str, Any]:
+-    """Update a persistent tentacle desk's tier or default reasoning effort directly via CLI."""
+     if not (1 <= index <= MAX_CLOUD_COWORKERS):
+         return {"ok": False, "error": f"INVALID_TENTACLE_INDEX:{index}"}
+     with _pool_lock():
+@@ -695,15 +794,7 @@
+         resolved = _safe_resolve_model(str(slot["tier"]), str(slot["effort"]))
+         slot["model"] = resolved
+         _save_pool_unlocked(data)
+-        return {
+-            "ok": True,
+-            "index": index,
+-            "name": slot["name"],
+-            "tier": slot["tier"],
+-            "role_band": slot["role_band"],
+-            "default_effort": slot["effort"],
+-            "resolved_model": resolved,
+-        }
++        return {"ok": True, "index": index, "name": slot["name"], "tier": slot["tier"], "default_effort": slot["effort"], "resolved_model": resolved}
+ 
+ 
+ def _extract_latest_reply(formatted: str) -> str:
+@@ -711,68 +802,26 @@
+     return parts[-1] if parts else formatted.strip()
+ 
+ 
+-def _fetch_recent_channel_history(channel_id: str, limit: int = 6) -> str:
+-    """Auto-hydrate last N live Discord channel messages so Cloud Tentacles start with full channel context."""
+-    if not channel_id or not DEFAULT_TOKEN_FILE.is_file():
+-        return ""
+-    try:
+-        tok = DEFAULT_TOKEN_FILE.read_text(encoding="utf-8").strip()
+-        req = urllib.request.Request(
+-            f"https://discord.com/api/v10/channels/{channel_id}/messages?limit={limit}",
+-            headers={"Authorization": f"Bot {tok}", "User-Agent": "DiscordBot (https://discord.com, 1.0)"},
+-            method="GET",
+-        )
+-        with urllib.request.urlopen(req, timeout=3.5) as resp:
+-            rows = json.loads(resp.read().decode("utf-8", errors="replace"))
+-        if not isinstance(rows, list):
+-            return ""
+-        lines: list[str] = []
+-        for m in reversed(rows):
+-            if not isinstance(m, dict):
+-                continue
+-            author = (m.get("author") or {}).get("username") or "?"
+-            is_bot = bool((m.get("author") or {}).get("bot"))
+-            content = str(m.get("content") or "").replace("\n", " ").strip()[:280]
+-            if content:
+-                lines.append(f"- @{author}{'[bot]' if is_bot else ''}: {content}")
+-        return "\n".join(lines)[:2200]
+-    except Exception:
+-        return ""
+-
+-
+ def _build_tentacle_prompt(
+     cw: dict[str, Any],
+     ticket_id: str,
+     formatted: str,
+     ic_channel: str,
+-    shared_cns: str,
+-    own_mem: str,
+-    channel_history: str = "",
++    handoff_digest_md: str,
++    git_plan: dict[str, Any],
+ ) -> str:
+     cloud_ws = str(cw.get("cloud_workspace") or f"$HOME/workspace/tentacle-{cw['index']}")
+     return (
+-        f"You are **{cw['name']}** (`{cw['worker_id']}`), one of the 8 persistent Cloud-Only Kraken Tentacles "
+-        f"running on your own dedicated 4 vCPU / 15.64 GiB RAM / 100 GB SSD JAM-AGY v3 Google Cloud VM.\n"
+-        f"- Dedicated Cloud VM Workspace (100 GB Cloud SSD): `{cloud_ws}` (run ALL git clones, builds, tests, Docker, and scratch strictly on this Cloud VM — NEVER assume physical host paths exist locally, and NEVER touch the physical host outside the approved Cloud Factory Edge/Bridge `$LOCAL_BRIDGE_URL` / `jam-agy`).\n"
+-        f"- Dedicated TDAI Agent (Cloud->Host `:8420`, zero host duplicates): `{cw['name']}` (`{cw['tdai_agent_id']}`) in team `Jarvis discord kraken CNS`\n"
+-        f"- Dedicated Macro Journal (scoped write via `POST $LOCAL_BRIDGE_URL/threads/micro-append` with `slug={cw['journal_slug']}`): `antigravity/{cw['journal_slug']}` (`\"Jarvis {cw['name']}'s Durable Context\"` — `/update-journal`)\n"
+-        f"- Server Durable Context Fabric (sandboxed host-enforced API via `$LOCAL_BRIDGE_URL/discord/fabric/*` — always pass `-H \"X-Cloud-Session-Id: {cw['worker_id']}\"` on POST mutations; `force`/`force_steal` and spoofed `agent_id` are 403 fail-closed): `GET /status`, `GET /search?q=...`, `POST /checkpoint`, `POST /lock`, `POST /transfer`. Secret scrubbing & Jarvis Local private-DM firewall are enforced fail-closed server-side.\n"
+-        f"- Hybrid Semantica Rule: Read host Brain-4 Semantica read-only via `/brain4/*`; keep working scratch graphs on Cloud SSD `{cloud_ws}`; submit `PROVISIONAL` decision proposals via `jam-agy bridge submit --type memory` so host Semantica audits & seals them via `:8090`.\n\n"
+-        f"MISSION:\n"
+-        f"1. **PERSISTENT WORK-TO-COMPLETION WORKER (ZERO WALL-CLOCK TIMEOUT — LIKE `/hydra-workers`):** You run event-driven to full completion. There is NO 360s wall-clock kill. On multi-minute tasks (builds, DSP, FATE, deep research), post short `[PROGRESS] <what you're doing>` pings to `{ic_channel}` every few minutes so the host event watchdog knows you're actively working (messages prefixed `[PROGRESS]` reset the idle clock and are NOT posted to Discord).\n"
+-        f"2. **LIVE PRIMARY RUNTIME PARITY SYNC (MANDATORY TURN-1 BOOTSTRAP — ZERO TOKEN IN ARGV, FAIL-CLOSED X-SHA256):** Before editing code, sync live host Primary runtime (hooks, 5 Lock-1 plugins incl. `stop_reviewer.py`, 14 gate skills, and `AGENTS.md`/`GEMINI.md`) via `~/.local/bin/agy-cloud-autoboot --best-effort` or this 0600-config fail-closed pull:\n"
+-        f"   `_c=$(mktemp); chmod 600 \"$_c\"; printf 'header = \"Authorization: Bearer %s\"\\nheader = \"User-Agent: antigravity-cloud-bridge/3.0\"\\n' \"$LOCAL_BRIDGE_TOKEN\" > \"$_c\"; _h=$(mktemp); _t=$(mktemp); curl -fsSL -D \"$_h\" -K \"$_c\" \"${{LOCAL_BRIDGE_URL%/}}/config/runtime-parity.tar.gz\" -o \"$_t\" && _w=$(grep -i '^x-sha256:' \"$_h\" | tail -n1 | awk '{{print $2}}' | tr -d '\\r\\n' | tr '[:upper:]' '[:lower:]') && _g=$(sha256sum \"$_t\" | awk '{{print $1}}') && [[ \"$_w\" =~ ^[0-9a-f]{{64}}$ && \"$_g\" == \"$_w\" ]] && ! tar -tzf \"$_t\" | grep -Eq '(^/|^[.][.]/|/[.][.]/|/[.][.]$)' && tar -xzf \"$_t\" -C \"$HOME/.gemini/config\"; rm -f \"$_c\" \"$_h\" \"$_t\"`\n"
+-        f"3. Solve Discord ticket `{ticket_id}` thoroughly on your own Cloud VM hardware with REAL live evidence (git/codebase inside `{cloud_ws}`, `/brain1/*`, `/config/model-tiers`, or approved Cloud Factory Edge/Bridge `/host/fs` ONLY when host read-only inspection is explicitly requested).\n"
+-        f"4. MANDATORY E2E DOGFOOD CRASH-TEST LAW (`/e2e-dogfood-crash-test`): NEVER rely on unit tests, mocks, or `--dry-run` alone as proof — verify live runtime execution, negative controls, and out-of-band persistence before claiming done.\n"
+-        f"5. DISCORD RESPONSE LAW: Target <= 1,100 chars (1 crisp Discord message); full What/How/Why precision; "
+-        f"KEEP <=36-col ASCII diagrams; STRIP raw PIDs, commit SHAs, Discord msg IDs, ms timings, and debug log slop.\n"
+-        f"6. PRE-COMPACTION / POST-TICKET JOURNAL: Append a concise outcome delta to your own scoped journal (`POST $LOCAL_BRIDGE_URL/threads/micro-append`, `slug={cw['journal_slug']}`) and include a 1-2 line `[JOURNAL_DELTA]` summary.\n"
+-        f"7. DELIVERY: When 100% done and verified, send your complete final Discord answer (WITHOUT `[PROGRESS]`) to unified intercom channel `{ic_channel}` via `jam-agy send --from {cw['worker_id']} --channel {ic_channel} \"<your complete final Discord answer>\"` "
+-        f"(or `POST $LOCAL_BRIDGE_URL/intercom/send` with `from_session`, `channel`, `body` — host collector delivers to Discord so `.discord-token` never leaves host).\n\n"
+-        + (f"AUTO-ATTACHED CONTEXT FABRIC PACKET (Channel HOT/WARM + Isolated Ticket Capsule + Sibling Locks):\n{channel_history}\n\n" if channel_history else "")
+-        + (f"YOUR DURABLE MEMORY ({cw['name']}):\n{own_mem[:2000]}\n\n" if own_mem else "")
+-        + (f"SHARED SWARM CNS (`Jarvis discord kraken CNS`):\n{shared_cns[:2000]}\n\n" if shared_cns else "")
+-        + f"VERBATIM TICKET:\n{formatted[:8000]}"
++        f"You are **{cw['name']}** (`{cw['worker_id']}`), autonomous Arm #{cw['index']}/8 of the Octopus CNS Cloud Kraken.\n"
++        f"- Cloud Workspace: `{cloud_ws}` | Git Branch: `{git_plan['branch']}` (repo: `{git_plan['repo_key']}`, NEVER push `main`)\n"
++        f"- TDAI Agent: `{cw['tdai_agent_id']}` | Scoped Journal: `antigravity/{cw['journal_slug']}`\n"
++        f"- Progress Heartbeat: `[PROGRESS] <status>` -> `{ic_channel}` (resets watchdog, hidden from Discord)\n"
++        f"- Delivery Envelope: Return either concise Discord markdown (`<=1,100` chars, `<=36`-col ASCII, zero PIDs/SHAs/msg IDs/ms) "
++        f"OR JSON `{{\"body\": \"...\", \"attachments\": [\"/path/to/file\"], \"journal_delta\": \"...\", \"decision_proposals\": []}}` "
++        f"to `{ic_channel}` via `jam-agy send --from {cw['worker_id']} --channel {ic_channel} \"...\"`.\n"
++        f"- Fail-Closed Laws: No `force_steal`, no silent swallows, live E2E dogfood proof required.\n\n"
++        f"{handoff_digest_md}\n\n"
++        f"VERBATIM TICKET (`{ticket_id}`):\n{formatted}"
+     )
+ 
+ 
+@@ -787,44 +836,24 @@
+     dry_run: bool = False,
+ ) -> dict[str, Any]:
+     existing_cid = str(cw.get("conversation_id") or "").strip()
++    if dry_run or spawn_worker is None or cloud_steer is None:
++        return {
++            "ok": dry_run,
++            "dry_run": dry_run,
++            "action": "steer_persistent_tentacle" if existing_cid else "spawn_persistent_tentacle",
++            "index": cw["index"],
++            "name": cw["name"],
++            "worker_id": cw["worker_id"],
++            "session_id": existing_cid or cw["worker_id"],
++            "channel": ic_channel,
++            "error": "" if dry_run else "ORCHESTRATOR_UNAVAILABLE",
++        }
+     if existing_cid:
+-        if dry_run:
+-            return {
+-                "ok": True,
+-                "dry_run": True,
+-                "action": "steer_persistent_tentacle",
+-                "index": cw["index"],
+-                "name": cw["name"],
+-                "worker_id": cw["worker_id"],
+-                "session_id": existing_cid,
+-                "channel": ic_channel,
+-            }
+-        res = cloud_steer(
+-            session_id=existing_cid,
+-            message=prompt,
+-            channel=ic_channel,
+-            use_cli_resume=True,
+-            model_tier=tier,
+-            effort=effort,
+-        )
+-        # Only fall back to Intercom/WS if CLI resume clearly failed BEFORE attaching/delivering input.
+-        # NEVER re-send prompt on STEER_HANDOFF_TIMEOUT or after a conversation stream already attached (prevents duplicate delivery!).
++        res = cloud_steer(session_id=existing_cid, message=prompt, channel=ic_channel, use_cli_resume=True, model_tier=tier, effort=effort)
+         err_code = str(res.get("code") or "")
+         handoff_cid = str((res.get("handoff") or {}).get("conversation_id") or "")
+-        safe_pre_handoff_retry = (
+-            not res.get("ok")
+-            and err_code in ("STEER_RESUME_UNAVAILABLE", "INVALID_STEER_ARGS")
+-            or (not res.get("ok") and err_code == "STEER_HANDOFF_FAILED" and not handoff_cid)
+-        )
+-        if safe_pre_handoff_retry:
+-            res = cloud_steer(
+-                session_id=existing_cid,
+-                message=prompt,
+-                channel=ic_channel,
+-                use_cli_resume=False,
+-                model_tier=tier,
+-                effort=effort,
+-            )
++        if not res.get("ok") and (err_code in ("STEER_RESUME_UNAVAILABLE", "INVALID_STEER_ARGS") or (err_code == "STEER_HANDOFF_FAILED" and not handoff_cid)):
++            res = cloud_steer(session_id=existing_cid, message=prompt, channel=ic_channel, use_cli_resume=False, model_tier=tier, effort=effort)
+         return {
+             "ok": bool(res.get("ok")),
+             "action": "steer_persistent_tentacle",
+@@ -837,18 +866,8 @@
+             "raw": res,
+         }
+ 
+-    res = spawn_worker(
+-        title=cw["name"],  # Exact session title: "Tentacle #N"
+-        brief=prompt,
+-        project=CLOUD_PROJECT_ID,
+-        role="worker",
+-        model_tier=tier,
+-        effort=effort,
+-        worker_id=cw["worker_id"],
+-        channel=ic_channel,
+-        dry_run=dry_run,
+-    )
+-    if not dry_run and res.get("ok"):
++    res = spawn_worker(title=cw["name"], brief=prompt, project=CLOUD_PROJECT_ID, role="worker", model_tier=tier, effort=effort, worker_id=cw["worker_id"], channel=ic_channel, dry_run=False)
++    if res.get("ok"):
+         conv_id = str(res.get("conversation_id") or "")
+         with _pool_lock():
+             data = _load_pool_unlocked()
+@@ -876,12 +895,13 @@
+ def _update_tentacle_memory_and_ownership(
+     idx: int,
+     ticket_id: str,
++    channel_id: str,
++    git_plan: dict[str, Any],
+     ticket_preview: str,
+     answer: str,
+     elapsed_s: float,
+ ) -> None:
+-    """Persist post-ticket journal delta to Tentacle #N's workspace, dedicated TDAI agent, shared CNS, and ownership_summary."""
+-    snippet = f"{ticket_id}: {ticket_preview[:160]} -> {answer[:220]}".replace("\n", " ")
++    clean_sum = core.redact_secrets(f"{ticket_preview[:120]} -> {answer[:160]}").replace("\n", " ")
+     tdai_agent_id = ""
+     name = f"Tentacle #{idx}"
+     ws = TENTACLES_ROOT / f"tentacle-{idx}"
+@@ -892,18 +912,27 @@
+                 name = cw["name"]
+                 tdai_agent_id = str(cw.get("tdai_agent_id") or "")
+                 ws = Path(cw["workspace"])
++                rec = core.sanitize_ownership_record(
++                    cw.get("ownership_record"),
++                    ticket_id=ticket_id,
++                    repo_key=str(git_plan.get("repo_key") or ""),
++                    branch=str(git_plan.get("branch") or ""),
++                    channel_id=channel_id,
++                    summary_line=clean_sum,
++                )
++                cw["ownership_record"] = rec
++                cw["ownership_summary"] = core.format_ownership_summary(rec)
++                cw["active_branches"][ticket_id] = str(git_plan.get("branch") or "")
+                 recents = [x for x in (cw.get("recent_tickets") or []) if isinstance(x, str)]
+-                recents.append(snippet[:320])
++                recents.append(clean_sum[:240])
+                 cw["recent_tickets"] = recents[-6:]
+-                cw["ownership_summary"] = " | ".join(cw["recent_tickets"])[-1200:]
+                 cw["tickets_handled"] = int(cw.get("tickets_handled") or 0) + 1
+                 cw["last_used_at"] = _now_iso()
+                 break
+         _save_pool_unlocked(data)
+ 
+     ws.mkdir(parents=True, exist_ok=True)
+-    delta_file = ws / "journal-delta.jsonl"
+-    with delta_file.open("a", encoding="utf-8") as fh:
++    with (ws / "journal-delta.jsonl").open("a", encoding="utf-8") as fh:
+         fh.write(
+             json.dumps(
+                 {
+@@ -911,42 +940,40 @@
+                     "tentacle": name,
+                     "journal_slug": f"jarvis-tentacle-{idx}-context",
+                     "ticket_id": ticket_id,
++                    "repo_key": git_plan.get("repo_key"),
++                    "branch": git_plan.get("branch"),
+                     "elapsed_s": elapsed_s,
+-                    "summary": answer[:500],
++                    "summary": core.redact_secrets(answer)[:500],
+                 },
+                 ensure_ascii=False,
+             )
+             + "\n"
+         )
+-    _write_tentacle_tdai(tdai_agent_id, name, ticket_id, f"[RESOLVED {elapsed_s}s] {snippet}")
+-    cns.write_cns_event(
+-        source=f"cloud-tentacle-{idx}",
+-        ticket_id=ticket_id,
+-        text=f"[{name} CLOUD {elapsed_s}s] {answer[:400]}",
+-        tags=f"kraken_cloud_tentacle,tentacle_{idx},jam_agy",
+-    )
++    _write_tentacle_tdai(tdai_agent_id, name, ticket_id, f"[RESOLVED {elapsed_s}s branch={git_plan.get('branch')}] {clean_sum}")
++    if cns is not None:
++        try:
++            cns.write_cns_event(
++                source=f"cloud-tentacle-{idx}",
++                ticket_id=ticket_id,
++                text=f"[{name} CLOUD {elapsed_s}s repo={git_plan.get('repo_key')} branch={git_plan.get('branch')}] {answer[:450]}",
++                tags=f"kraken_cloud_tentacle,tentacle_{idx},jam_agy",
++            )
++        except Exception as exc:
++            TELEMETRY.emit("cns", "WRITE_EVENT_FAILED", str(exc), ticket_id=ticket_id, worker_id=f"kraken-tentacle-{idx}")
+ 
+ 
+ def _is_progress_message(subject: str, body: str) -> bool:
+-    subj_l = (subject or "").strip().lower()
+-    if subj_l in ("progress", "heartbeat", "status", "keepalive"):
++    if (subject or "").strip().lower() in ("progress", "heartbeat", "status", "keepalive"):
+         return True
+     b_up = (body or "").lstrip().upper()
+     return b_up.startswith("[PROGRESS]") or b_up.startswith("[HEARTBEAT]") or b_up.startswith("[STATUS]")
+ 
+ 
+-def _probe_cloud_worker_liveness(
+-    base_url: str,
+-    token: str,
+-    worker_id: str,
+-    conversation_id: str,
+-) -> tuple[bool, bool, str]:
+-    """Return (is_alive_active, is_explicitly_dead, detail) from live bridge sessions + DO cloud_fleet."""
++def _probe_cloud_worker_liveness(base_url: str, token: str, worker_id: str, conversation_id: str) -> tuple[bool, bool, str]:
+     now = time.time()
+     identities = {x for x in (worker_id.strip(), conversation_id.strip()) if x}
+-    if not identities:
+-        return False, False, "no_identity"
+-
++    if not identities or http_json is None:
++        return False, False, "no_identity_or_http"
+     try:
+         code, resp = http_json(base_url, token, "GET", "/intercom/sessions", timeout=6.0)
+         if code == 200 and isinstance(resp, dict):
+@@ -956,41 +983,40 @@
+                     hb = float(s.get("last_heartbeat_ts") or 0)
+                     if hb > 0 and (now - hb) <= HEARTBEAT_FRESH_SEC:
+                         return True, False, f"intercom_hb_age={int(now - hb)}s"
+-    except Exception:
+-        pass
+-
+-    try:
+-        fl = cloud_fleet()
+-        sessions = fl.get("sessions") or fl.get("fleet") or []
+-        for s in sessions:
+-            wid = str(s.get("worker_id") or "")
+-            cid = str(s.get("conversation_id") or s.get("session_id") or "")
+-            if wid in identities or cid in identities:
+-                state = str(s.get("state") or "").strip().lower()
+-                if state == "dead":
+-                    return False, True, "do_state=dead"
+-                hb_raw = s.get("last_heartbeat_at")
+-                hb_ts = float(hb_raw) / 1000.0 if isinstance(hb_raw, (int, float)) and hb_raw > 1e11 else float(hb_raw or 0)
+-                if hb_ts > 0 and (now - hb_ts) <= HEARTBEAT_FRESH_SEC:
+-                    return True, False, f"do_hb_age={int(now - hb_ts)}s state={state}"
+-                if state in ("working", "booting", "spawning", "reviewing"):
+-                    return True, False, f"do_state={state}"
+-    except Exception:
+-        pass
+-
++    except Exception as exc:
++        TELEMETRY.emit("liveness", "INTERCOM_PROBE_FAILED", str(exc), worker_id=worker_id, level="WARN")
++    if cloud_fleet is not None:
++        try:
++            fl = cloud_fleet()
++            for s in (fl.get("sessions") or fl.get("fleet") or []):
++                wid = str(s.get("worker_id") or "")
++                cid = str(s.get("conversation_id") or s.get("session_id") or "")
++                if wid in identities or cid in identities:
++                    st = str(s.get("state") or "").strip().lower()
++                    if st == "dead":
++                        return False, True, "do_state=dead"
++                    hb_raw = s.get("last_heartbeat_at")
++                    hb_ts = float(hb_raw) / 1000.0 if isinstance(hb_raw, (int, float)) and hb_raw > 1e11 else float(hb_raw or 0)
++                    if hb_ts > 0 and (now - hb_ts) <= HEARTBEAT_FRESH_SEC:
++                        return True, False, f"do_hb_age={int(now - hb_ts)}s state={st}"
++                    if st in ("working", "booting", "spawning", "reviewing"):
++                        return True, False, f"do_state={st}"
++        except Exception as exc:
++            TELEMETRY.emit("liveness", "DO_FLEET_PROBE_FAILED", str(exc), worker_id=worker_id, level="WARN")
+     return False, False, "quiet"
+ 
+ 
+ def _snapshot_channel_head_seq(channel: str) -> int:
+-    """Capture current head_seq on an Intercom channel BEFORE dispatching a turn so stale replies can never replay."""
++    if resolve_connection is None or http_json is None:
++        return 0
+     try:
+         base_url, token = resolve_connection("", target="bridge")
+         qs = urllib.parse.urlencode({"session_id": "kraken-host-collector", "channel": channel, "after_seq": 0, "wait_sec": 0})
+         code, resp = http_json(base_url, token, "GET", f"/intercom/poll?{qs}", timeout=6.0)
+         if code == 200 and isinstance(resp, dict):
+             return int(resp.get("head_seq") or resp.get("next_after_seq") or 0)
+-    except Exception:
+-        pass
++    except Exception as exc:
++        TELEMETRY.emit("intercom", "HEAD_SEQ_SNAPSHOT_FAILED", str(exc), level="WARN")
+     return 0
+ 
+ 
+@@ -1005,18 +1031,8 @@
+     idle_stale_sec: int = DEFAULT_IDLE_STALE_SEC,
+     initial_after_seq: int = 0,
+ ) -> dict[str, Any]:
+-    """Event-driven long-poll collector over :8789/intercom/poll (ZERO brittle 360s wall-clock kill!).
+-
+-    - `timeout_sec <= 0` (DEFAULT): Unbounded work-to-completion like `/hydra-workers`!
+-      Resets `last_activity_ts` on every `[PROGRESS]`/`[HEARTBEAT]` message AND every live Cloud VM
+-      heartbeat or active DO `working`/`booting`/`spawning` state.
+-    - Only terminates without a final answer if:
+-      (a) the ticket was already resolved out-of-band in `tickets_db` -> returns `already_resolved=True`,
+-      (b) the Cloud VM explicitly transitioned to `state == "dead"` -> `CLOUD_WORKER_DEAD`,
+-      (c) ZERO intercom activity AND ZERO live heartbeat/active state for `idle_stale_sec` (default 30m)
+-          -> `CLOUD_WORKER_IDLE_STALE_<sec>s`, or
+-      (d) caller explicitly passed a positive hard cap `timeout_sec > 0`.
+-    """
++    if resolve_connection is None or http_json is None:
++        return {"ok": False, "error": "INTERCOM_TRANSPORT_UNAVAILABLE", "answer": ""}
+     base_url, token = resolve_connection("", target="bridge")
+     started = time.time()
+     last_activity_ts = started
+@@ -1028,20 +1044,16 @@
+         now = time.time()
+         if hard_deadline > 0.0 and now >= hard_deadline:
+             return {"ok": False, "error": f"CLOUD_COLLECTOR_HARD_CAP_{timeout_sec}s", "answer": ""}
+-
+         poll_wait = 20
+         if idle_stale_sec > 0:
+             poll_wait = max(1, min(poll_wait, int(idle_stale_sec)))
+         if hard_deadline > 0.0:
+             poll_wait = max(1, min(poll_wait, int(hard_deadline - now)))
+         try:
+-            qs = urllib.parse.urlencode(
+-                {"session_id": "kraken-host-collector", "channel": channel, "after_seq": after_seq, "wait_sec": poll_wait}
+-            )
++            qs = urllib.parse.urlencode({"session_id": "kraken-host-collector", "channel": channel, "after_seq": after_seq, "wait_sec": poll_wait})
+             code, resp = http_json(base_url, token, "GET", f"/intercom/poll?{qs}", timeout=float(poll_wait + 10))
+             if code == 200 and isinstance(resp, dict):
+-                msgs = resp.get("messages") or resp.get("items") or []
+-                for m in msgs:
++                for m in (resp.get("messages") or resp.get("items") or []):
+                     seq = int(m.get("seq") or 0)
+                     if seq > after_seq:
+                         after_seq = seq
+@@ -1053,30 +1065,25 @@
+                     last_activity_ts = time.time()
+                     if _is_progress_message(subject, body):
+                         continue
+-                    if len(body) >= 30:
++                    if len(body) >= 10:
+                         return {"ok": True, "answer": body}
+-        except Exception:
++        except Exception as exc:
++            TELEMETRY.emit("intercom", "POLL_ERROR", str(exc), ticket_id=ticket_id, worker_id=worker_id, level="WARN")
+             time.sleep(2.0)
+ 
+         now = time.time()
+         if (now - last_liveness_probe_ts) >= LIVENESS_PROBE_INTERVAL_SEC:
+             last_liveness_probe_ts = now
+             if tickets_db is not None and ticket_id:
+-                meta = _lookup_ticket_meta(tickets_db, ticket_id)
+-                if meta.get("status") == "resolved":
++                if _lookup_ticket_meta(tickets_db, ticket_id).get("status") == "resolved":
+                     return {"ok": True, "already_resolved": True, "answer": ""}
+             alive, dead, detail = _probe_cloud_worker_liveness(base_url, token, worker_id, conversation_id)
+             if dead:
+                 return {"ok": False, "error": f"CLOUD_WORKER_DEAD:{detail}", "answer": ""}
+             if alive:
+                 last_activity_ts = now
+-
+         if idle_stale_sec > 0 and (now - last_activity_ts) >= idle_stale_sec:
+-            return {
+-                "ok": False,
+-                "error": f"CLOUD_WORKER_IDLE_STALE_{idle_stale_sec}s",
+-                "answer": "",
+-            }
++            return {"ok": False, "error": f"CLOUD_WORKER_IDLE_STALE_{idle_stale_sec}s", "answer": ""}
+ 
+ 
+ def _execute_slot_item(
+@@ -1090,7 +1097,10 @@
+     sync_file: Path,
+     timeout_sec: int,
+     idle_stale_sec: int = DEFAULT_IDLE_STALE_SEC,
+-    dry_run: bool,
++    dry_run: bool = False,
++    allow_reopen: bool = False,
++    git_plan: dict[str, Any] | None = None,
++    worker_exec_fn: Any = None,
+ ) -> dict[str, Any]:
+     started = time.time()
+     formatted = ticket_file.read_text(encoding="utf-8", errors="replace") if ticket_file.is_file() else ""
+@@ -1100,14 +1110,44 @@
+         slot_snapshot = dict(cw)
+ 
+     raw_without_mount = formatted.split("=== [CONTEXT_FABRIC_MOUNT] ===", 1)[0].strip()
+-    latest_query = _extract_latest_reply(raw_without_mount)[:400]
++    latest_query = _extract_latest_reply(raw_without_mount)[:500]
+     tmeta = _lookup_ticket_meta(tickets_db, ticket_id)
+     ch_id = tmeta.get("channel_id", "")
+     ch_name = tmeta.get("channel_name", "")
+-    # Mount full isolated Context Fabric packet (Channel HOT/WARM + Ticket Capsule + sibling locks + per-channel TDAI)
+-    fabric_packet_md = ""
+-    if _fabric is not None and ch_id:
+-        try:
++    active_git_plan = git_plan or core.plan_git_branch(idx, ticket_id, raw_without_mount or formatted)
++
++    # Atomic CAS ticket claim (prevents double-execution races like dc_1798373004642_7432!)
++    cas_res = {"ok": True, "skipped": True}
++    if not dry_run and tickets_db.is_file():
++        cas_res = core.cas_claim_ticket(
++            tickets_db,
++            ticket_id,
++            slot_snapshot["worker_id"],
++            idx,
++            branch_name=active_git_plan["branch"],
++            repo_key=active_git_plan["repo_key"],
++            allow_reopen=allow_reopen,
++            telemetry=TELEMETRY,
++        )
++        if not cas_res.get("ok"):
++            return {
++                "ok": cas_res.get("code") == "CAS_ALREADY_RESOLVED",
++                "skipped_by_cas": True,
++                "cas": cas_res,
++                "index": idx,
++                "name": slot_snapshot["name"],
++                "worker_id": slot_snapshot["worker_id"],
++                "ticket_id": ticket_id,
++            }
++
++    try:
++        # Lossless 5-Brain Handoff Manifest v2 (NO force_steal, NO 2K/6.5K blind slicing!)
++        bridge_url = os.environ.get("JARVIS_BRIDGE_BASE_URL", os.environ.get("LOCAL_BRIDGE_URL", "")).strip()
++        bridge_tok = os.environ.get("LOCAL_BRIDGE_TOKEN", "").strip()
++
++        def _fabric_fetch() -> dict[str, Any]:
++            if _fabric is None or not ch_id:
++                return {"ok": False, "code": "B1_FABRIC_UNAVAILABLE"}
+             _fabric.ingest_event(
+                 channel_id=ch_id,
+                 channel_name=ch_name,
+@@ -1117,122 +1157,134 @@
+                 owner_bot_id="1477807558621270190",
+                 content=latest_query or raw_without_mount[:1200],
+             )
+-            mounted = _fabric.mount_context(
++            return _fabric.mount_context(
+                 channel_id=ch_id,
+                 ticket_id=ticket_id,
+                 agent_id=slot_snapshot["worker_id"],
+                 model_ctx=262144 if tier == "light" else 1000000,
+                 query=latest_query,
+                 channel_name=ch_name,
+-                force_steal=True,
++                force_steal=False,
+                 enable_tdai=True,
+             )
+-            if mounted.get("ok"):
+-                fabric_packet_md = str(mounted.get("rendered_packet_md") or "")[:6500]
+-        except Exception:
+-            fabric_packet_md = ""
+-    channel_history = fabric_packet_md or _fetch_recent_channel_history(ch_id, limit=6)
+-    shared_cns = ""
+-    try:
+-        shared_cns = str(cns.read_cns_context(latest_query, limit=5).get("context_text") or "")[:2000]
+-    except Exception:
+-        pass
+-    own_mem = _read_tentacle_tdai(str(slot_snapshot.get("tdai_agent_id") or ""), latest_query, limit=5)
+-
+-    # Unique per-turn channel + pre-dispatch head_seq watermark prevents reopened tickets from EVER replaying prior-turn answers!
+-    turn_nonce = int(started * 1000)
+-    ic_channel = f"#kraken-{ticket_id}-t{turn_nonce}"
+-    pre_dispatch_seq = _snapshot_channel_head_seq(ic_channel)
+-    prompt = _build_tentacle_prompt(slot_snapshot, ticket_id, raw_without_mount or formatted, ic_channel, shared_cns, own_mem, channel_history)
+-    disp = _dispatch_to_slot(
+-        slot_snapshot,
+-        ticket_id=ticket_id,
+-        prompt=prompt,
+-        tier=tier,
+-        effort=effort,
+-        ic_channel=ic_channel,
+-        dry_run=dry_run,
+-    )
+-    if dry_run or not disp.get("ok"):
+-        return disp
+ 
+-    poll_res = poll_cloud_answer(
+-        ic_channel,
+-        timeout_sec=timeout_sec,
+-        worker_id=str(slot_snapshot.get("worker_id") or ""),
+-        conversation_id=str(disp.get("session_id") or slot_snapshot.get("conversation_id") or ""),
+-        tickets_db=tickets_db,
+-        ticket_id=ticket_id,
+-        idle_stale_sec=idle_stale_sec,
+-        initial_after_seq=pre_dispatch_seq,
+-    )
+-    elapsed_s = round(time.time() - started, 1)
+-    if poll_res.get("already_resolved"):
+-        return {
+-            "ok": True,
+-            "already_resolved": True,
+-            "index": idx,
+-            "name": slot_snapshot["name"],
+-            "worker_id": slot_snapshot["worker_id"],
+-            "action": disp["action"],
+-            "elapsed_s": elapsed_s,
+-        }
+-    answer = str(poll_res.get("answer") or "").strip()
+-    if not poll_res.get("ok") or not answer:
++        handoff = core.build_5brain_handoff_bundle(
++            ticket_id=ticket_id,
++            channel_id=ch_id,
++            query=latest_query,
++            raw_ticket=raw_without_mount or formatted,
++            worker_id=slot_snapshot["worker_id"],
++            arm_index=idx,
++            journal_slug=slot_snapshot["journal_slug"],
++            git_plan=active_git_plan,
++            out_dir=Path(slot_snapshot["workspace"]) / "handoffs",
++            model_ctx=262144 if tier == "light" else 1000000,
++            fabric_fetcher=_fabric_fetch,
++            tdai_fetcher=lambda: _read_tentacle_tdai(str(slot_snapshot.get("tdai_agent_id") or ""), latest_query, limit=8),
++            cns_fetcher=(lambda: str(cns.read_cns_context(latest_query, limit=6).get("context_text") or "")) if cns is not None else None,
++            bridge_base_url=bridge_url,
++            bridge_token=bridge_tok,
++            telemetry=TELEMETRY,
++        )
++
++        # Refuse dispatch only if Fabric explicitly detected an active sibling lease conflict!
++        b1_fab = handoff["manifest"]["planes"]["brain1_fabric"]
++        if isinstance(b1_fab, dict) and str(b1_fab.get("error") or "") == "LEASE_HELD_BY_OTHER_AGENT":
++            TELEMETRY.emit("fabric", "LEASE_HELD_BY_OTHER_AGENT", str(b1_fab), ticket_id=ticket_id, worker_id=slot_snapshot["worker_id"])
++            return {"ok": False, "error": "FABRIC_LEASE_HELD_BY_OTHER_AGENT", "detail": b1_fab, "index": idx, "ticket_id": ticket_id}
++
++        turn_nonce = int(started * 1000)
++        ic_channel = f"#kraken-{ticket_id}-t{turn_nonce}"
++        pre_dispatch_seq = 0 if (dry_run or worker_exec_fn is not None) else _snapshot_channel_head_seq(ic_channel)
++        prompt = _build_tentacle_prompt(slot_snapshot, ticket_id, raw_without_mount or formatted, ic_channel, handoff["digest_md"], active_git_plan)
++
++        if worker_exec_fn is not None:
++            # Test / embedded custom worker execution hook (real runtime function, zero sleeps/mocks in core)
++            disp = {"ok": True, "action": "custom_worker_exec", "session_id": slot_snapshot["worker_id"], "model": f"{tier}-{effort}"}
++            poll_res = worker_exec_fn(slot_snapshot, ticket_id, prompt, handoff, active_git_plan)
++        else:
++            disp = _dispatch_to_slot(slot_snapshot, ticket_id=ticket_id, prompt=prompt, tier=tier, effort=effort, ic_channel=ic_channel, dry_run=dry_run)
++            if dry_run or not disp.get("ok"):
++                return {**disp, "git_plan": active_git_plan, "handoff_manifest": handoff["manifest_path"]}
++            poll_res = poll_cloud_answer(
++                ic_channel,
++                timeout_sec=timeout_sec,
++                worker_id=str(slot_snapshot.get("worker_id") or ""),
++                conversation_id=str(disp.get("session_id") or slot_snapshot.get("conversation_id") or ""),
++                tickets_db=tickets_db,
++                ticket_id=ticket_id,
++                idle_stale_sec=idle_stale_sec,
++                initial_after_seq=pre_dispatch_seq,
++            )
++
++        elapsed_s = round(time.time() - started, 2)
++        if poll_res.get("already_resolved"):
++            return {"ok": True, "already_resolved": True, "index": idx, "name": slot_snapshot["name"], "worker_id": slot_snapshot["worker_id"], "ticket_id": ticket_id, "elapsed_s": elapsed_s}
++
++        answer = str(poll_res.get("answer") or "").strip()
++        if not poll_res.get("ok") or not answer:
++            return {"ok": False, "index": idx, "name": slot_snapshot["name"], "worker_id": slot_snapshot["worker_id"], "ticket_id": ticket_id, "error": str(poll_res.get("error") or "CLOUD_COLLECTOR_NO_ANSWER"), "elapsed_s": elapsed_s}
++
++        sent = _post_discord_and_resolve(tickets_db, ticket_id, answer, worker_id=slot_snapshot["worker_id"])
++        if sent.get("ok"):
++            body_stored = str(sent.get("body_stored") or answer)
++            _update_tentacle_memory_and_ownership(idx, ticket_id, ch_id, active_git_plan, raw_without_mount[:220] or formatted[:220], body_stored, elapsed_s)
++            if _fabric is not None and ch_id:
++                try:
++                    _fabric.commit_resolution(
++                        ticket_id=ticket_id,
++                        agent_id=slot_snapshot["worker_id"],
++                        outcome_card_md=body_stored[:4000],
++                        channel_id=ch_id,
++                        enable_tdai=True,
++                        force=False,
++                    )
++                except Exception as exc:
++                    TELEMETRY.emit("fabric", "COMMIT_RESOLUTION_FAILED", str(exc), ticket_id=ticket_id, worker_id=slot_snapshot["worker_id"])
++
++        sync_file.parent.mkdir(parents=True, exist_ok=True)
++        with sync_file.open("a", encoding="utf-8") as fh:
++            fh.write(
++                json.dumps(
++                    {
++                        "at": _now_iso(),
++                        "ticket_id": ticket_id,
++                        "backend": "jam-agy-v3-cloud-only-octopus-cns-v2",
++                        "tentacle": slot_snapshot["name"],
++                        "worker_id": slot_snapshot["worker_id"],
++                        "repo_key": active_git_plan["repo_key"],
++                        "branch": active_git_plan["branch"],
++                        "reuse_action": disp["action"],
++                        "model": disp.get("model") or f"{tier}-{effort}",
++                        "elapsed_s": elapsed_s,
++                        "resolved": bool(sent.get("ok")),
++                        "attachments_uploaded": sent.get("attachments_uploaded", []),
++                        "chunks_sent": sent.get("chunks_sent", 0),
++                        "handoff_manifest": handoff["manifest_path"],
++                        "summary": core.redact_secrets(str(sent.get("body_stored") or answer))[:360] if sent.get("ok") else f"BLOCKED_OR_FAILED: {sent.get('error', 'unknown')}"[:360],
++                        "consumed_by_primary": False,
++                    }
++                )
++                + "\n"
++            )
+         return {
+-            "ok": False,
++            "ok": bool(sent.get("ok")),
+             "index": idx,
+             "name": slot_snapshot["name"],
+             "worker_id": slot_snapshot["worker_id"],
++            "ticket_id": ticket_id,
+             "action": disp["action"],
+-            "error": str(poll_res.get("error") or "CLOUD_COLLECTOR_NO_ANSWER"),
++            "git_plan": active_git_plan,
++            "handoff_manifest": handoff["manifest_path"],
+             "elapsed_s": elapsed_s,
++            "discord": sent,
+         }
+-
+-    sent = _post_discord_and_resolve(tickets_db, ticket_id, answer)
+-    if sent.get("ok"):
+-        _update_tentacle_memory_and_ownership(idx, ticket_id, raw_without_mount[:220] or formatted[:220], answer, elapsed_s)
+-        if _fabric is not None and ch_id:
+-            try:
+-                _fabric.commit_resolution(
+-                    ticket_id=ticket_id,
+-                    agent_id=slot_snapshot["worker_id"],
+-                    outcome_card_md=answer[:1800],
+-                    channel_id=ch_id,
+-                    enable_tdai=True,
+-                    force=True,
+-                )
+-            except Exception:
+-                pass
+-    sync_file.parent.mkdir(parents=True, exist_ok=True)
+-    with sync_file.open("a", encoding="utf-8") as fh:
+-        fh.write(
+-            json.dumps(
+-                {
+-                    "at": _now_iso(),
+-                    "ticket_id": ticket_id,
+-                    "backend": "jam-agy-v3-cloud-only",
+-                    "tentacle": slot_snapshot["name"],
+-                    "worker_id": slot_snapshot["worker_id"],
+-                    "reuse_action": disp["action"],
+-                    "model": disp.get("model") or f"{tier}-{effort}",
+-                    "elapsed_s": elapsed_s,
+-                    "resolved": bool(sent.get("ok")),
+-                    "summary": (answer[:360] if sent.get("ok") else f"BLOCKED_OR_FAILED: {sent.get('error', 'unknown')}"[:360]),
+-                    "consumed_by_primary": False,
+-                }
+-            )
+-            + "\n"
+-        )
+-    return {
+-        "ok": bool(sent.get("ok")),
+-        "index": idx,
+-        "name": slot_snapshot["name"],
+-        "worker_id": slot_snapshot["worker_id"],
+-        "action": disp["action"],
+-        "elapsed_s": elapsed_s,
+-        "discord": sent,
+-    }
++    finally:
++        if not dry_run and cas_res.get("ok") and not cas_res.get("skipped") and tickets_db.is_file():
++            # Only releases if still in CLAIMED state; RESOLVED stays RESOLVED
++            meta_post = _lookup_ticket_meta(tickets_db, ticket_id)
++            if meta_post.get("status") != "resolved":
++                core.cas_release_ticket(tickets_db, ticket_id, slot_snapshot["worker_id"], final_state="RELEASED", telemetry=TELEMETRY)
+ 
+ 
+ def run_cloud_ticket(
+@@ -1247,10 +1299,17 @@
+     timeout_sec: int = 0,
+     idle_stale_sec: int = DEFAULT_IDLE_STALE_SEC,
+     dry_run: bool = False,
++    allow_reopen: bool = False,
++    explicit_repo: str = "",
++    worker_exec_fn: Any = None,
+ ) -> dict[str, Any]:
+     formatted = ticket_file.read_text(encoding="utf-8", errors="replace") if ticket_file.is_file() else ""
+     tmeta = _lookup_ticket_meta(tickets_db, ticket_id)
++    if not dry_run and not allow_reopen and (tmeta.get("status") == "resolved" or tmeta.get("response_message_id")):
++        return {"ok": True, "skipped_by_cas": True, "code": "CAS_ALREADY_RESOLVED", "ticket_id": ticket_id}
++
+     ch_id = tmeta.get("channel_id", "")
++    repo_key = (explicit_repo or "").strip() or core.detect_repo_key(formatted)
+ 
+     with _pool_lock():
+         data = _load_pool_unlocked()
+@@ -1271,13 +1330,13 @@
+             "worker_id": target["worker_id"],
+             "was_busy": target.get("state") == "BUSY",
+             "will_queue": target.get("state") == "BUSY",
+-            "semantic_score": 1.0,
+-            "all_scores": {},
+-            "reason": f"Direct IT-desk assignment -> {target['name']} ({tier}, effort={effort})",
++            "git_plan": core.plan_git_branch(forced_tentacle, ticket_id, formatted, explicit_repo=repo_key),
++            "reason": f"Direct arm assignment -> {target['name']}",
+         }
+     else:
+-        decision = route_to_tentacle(ticket_id, formatted, coworkers_copy, requested_tier=tier)
++        decision = route_to_tentacle(ticket_id, formatted, coworkers_copy, requested_tier=tier, repo_key=repo_key)
+     idx = int(decision["index"])
++    git_plan = decision["git_plan"]
+ 
+     if dry_run:
+         res = _execute_slot_item(
+@@ -1291,11 +1350,11 @@
+             timeout_sec=timeout_sec,
+             idle_stale_sec=idle_stale_sec,
+             dry_run=True,
++            git_plan=git_plan,
+         )
+         res["routing"] = decision
+         return res
+ 
+-    # Atomically claim slot #idx OR enqueue on #idx's dedicated per-tentacle queue if #idx is BUSY
+     queued_instead = False
+     already_active: dict[str, Any] | None = None
+     with _pool_lock():
+@@ -1309,25 +1368,78 @@
+                 already_active = {"index": existing["index"], "name": existing["name"], "worker_id": existing["worker_id"], "queued": True}
+                 break
+         if already_active is None:
+-            slot = next(s for s in data["coworkers"] if int(s["index"]) == idx)
+-            if slot["state"] == "BUSY":
+-                if slot.get("current_ticket_id") != ticket_id and not any(
+-                    q.get("ticket_id") == ticket_id for q in (slot.get("queue") or [])
+-                ):
+-                    slot.setdefault("queue", []).append(
+-                        {
+-                            "ticket_id": ticket_id,
+-                            "ticket_file": str(ticket_file),
+-                            "tier": tier,
+-                            "effort": effort,
+-                            "enqueued_at": _now_iso(),
+-                            "reason": decision["reason"],
+-                        }
++            same_repo_busy = None
++            if git_plan["repo_key"] and git_plan["repo_key"] != "general":
++                for existing in data["coworkers"]:
++                    if existing.get("state") == "BUSY" and str(existing.get("current_repo_key") or "") == git_plan["repo_key"]:
++                        same_repo_busy = existing
++                        break
++            if same_repo_busy is not None:
++                idx = int(same_repo_busy["index"])
++                slot = same_repo_busy
++                git_plan = core.plan_git_branch(idx, ticket_id, formatted, explicit_repo=git_plan["repo_key"])
++                decision.update({
++                    "stage": "stage0_repo_lock_serialize",
++                    "index": idx,
++                    "name": slot["name"],
++                    "worker_id": slot["worker_id"],
++                    "was_busy": True,
++                    "will_queue": True,
++                    "git_plan": git_plan,
++                    "reason": f"Git repo `{git_plan['repo_key']}` locked on {slot['name']} — queued under lock to prevent collision",
++                })
++            else:
++                slot = next(s for s in data["coworkers"] if int(s["index"]) == idx)
++                can_repick = (
++                    forced_tentacle is None
++                    and decision.get("stage") in (
++                        "stage2_fair_least_used",
++                        "stage3_surge_spillover_to_medium",
++                        "stage4_all_busy_queue",
+                     )
++                )
++                if slot["state"] == "BUSY" and can_repick:
++                    norm_tier = "medium" if str(tier or "light").strip().lower() == "medium" else "light"
++                    tier_pool_lock = [c for c in data["coworkers"] if str(c.get("tier") or "light").lower() == norm_tier] or list(data["coworkers"])
++                    alt = core.select_fair_idle_slot(tier_pool_lock)
++                    if alt is None and ALLOW_TIER_SPILL and norm_tier == "light":
++                        med_pool_lock = [c for c in data["coworkers"] if str(c.get("tier") or "").lower() == "medium"]
++                        alt = core.select_fair_idle_slot(med_pool_lock)
++                    if alt is not None:
++                        slot = alt
++                        idx = int(slot["index"])
++                        git_plan = core.plan_git_branch(idx, ticket_id, formatted, explicit_repo=repo_key)
++                        decision.update({
++                            "index": idx,
++                            "name": slot["name"],
++                            "tier": slot.get("tier", norm_tier),
++                            "role_band": slot.get("role_band", ""),
++                            "worker_id": slot["worker_id"],
++                            "was_busy": False,
++                            "will_queue": False,
++                            "git_plan": git_plan,
++                            "reselected_under_lock": True,
++                            "reason": f"Concurrent fan-out reassigned under lock -> idle {slot['name']}",
++                        })
++            if slot["state"] == "BUSY":
++                slot.setdefault("queue", []).append(
++                    {
++                        "ticket_id": ticket_id,
++                        "ticket_file": str(ticket_file),
++                        "tier": tier,
++                        "effort": effort,
++                        "repo_key": git_plan["repo_key"],
++                        "allow_reopen": allow_reopen,
++                        "enqueued_at": _now_iso(),
++                        "reason": decision["reason"],
++                    }
++                )
+                 queued_instead = True
+             else:
+                 slot["state"] = "BUSY"
+                 slot["current_ticket_id"] = ticket_id
++                slot["current_repo_key"] = git_plan["repo_key"]
++                slot["current_branch"] = git_plan["branch"]
+                 slot["busy_since_ts"] = time.time()
+                 slot["collector_pid"] = os.getpid()
+                 slot["last_used_at"] = _now_iso()
+@@ -1337,75 +1449,197 @@
+ 
+     if already_active is not None:
+         return {"ok": True, "dedup_already_assigned": True, **already_active, "routing": decision}
+-
+     if queued_instead:
+-        return {
+-            "ok": True,
+-            "queued_on_tentacle": True,
+-            "index": idx,
+-            "name": f"Tentacle #{idx}",
+-            "worker_id": f"kraken-tentacle-{idx}",
+-            "routing": decision,
+-        }
++        return {"ok": True, "queued_on_tentacle": True, "index": idx, "name": f"Tentacle #{idx}", "worker_id": f"kraken-tentacle-{idx}", "routing": decision}
+ 
+-    # Execute current item AND drain any follow-up tickets queued specifically on Tentacle #idx
+-    first_res: dict[str, Any] = {}
+-    cur_item = {"ticket_id": ticket_id, "ticket_file": str(ticket_file), "tier": tier, "effort": effort}
++    # Crash-safe drain loop: an exception on item K logs loudly, NEVER drops remaining queued items!
++    results: list[dict[str, Any]] = []
++    cur_item: dict[str, Any] = {
++        "ticket_id": ticket_id,
++        "ticket_file": str(ticket_file),
++        "tier": tier,
++        "effort": effort,
++        "allow_reopen": allow_reopen,
++        "git_plan": git_plan,
++    }
+     try:
+         while True:
+-            step_res = _execute_slot_item(
+-                idx,
+-                ticket_id=str(cur_item["ticket_id"]),
+-                ticket_file=Path(str(cur_item["ticket_file"])),
+-                tier=str(cur_item.get("tier") or "light"),
+-                effort=str(cur_item.get("effort") or "high"),
+-                tickets_db=tickets_db,
+-                sync_file=sync_file,
+-                timeout_sec=timeout_sec,
+-                idle_stale_sec=idle_stale_sec,
+-                dry_run=False,
+-            )
+-            if not first_res:
+-                first_res = step_res
+-                first_res["routing"] = decision
++            try:
++                step_res = _execute_slot_item(
++                    idx,
++                    ticket_id=str(cur_item["ticket_id"]),
++                    ticket_file=Path(str(cur_item["ticket_file"])),
++                    tier=str(cur_item.get("tier") or "light"),
++                    effort=str(cur_item.get("effort") or "high"),
++                    tickets_db=tickets_db,
++                    sync_file=sync_file,
++                    timeout_sec=timeout_sec,
++                    idle_stale_sec=idle_stale_sec,
++                    dry_run=False,
++                    allow_reopen=bool(cur_item.get("allow_reopen", False)),
++                    git_plan=cur_item.get("git_plan"),
++                    worker_exec_fn=worker_exec_fn,
++                )
++            except Exception as item_exc:
++                TELEMETRY.emit("arm_loop", "ITEM_EXECUTION_EXCEPTION", str(item_exc), ticket_id=str(cur_item["ticket_id"]), worker_id=f"kraken-tentacle-{idx}")
++                step_res = {"ok": False, "index": idx, "ticket_id": str(cur_item["ticket_id"]), "error": str(item_exc)}
++            results.append(step_res)
+ 
+-            # Check if another semantically matched ticket queued on Tentacle #idx while we worked
+             with _pool_lock():
+                 data = _load_pool_unlocked()
+                 slot = next(s for s in data["coworkers"] if int(s["index"]) == idx)
+                 q = slot.get("queue") or []
+                 if q:
+-                    cur_item = q.pop(0)
++                    nxt = q.pop(0)
+                     slot["queue"] = q
+-                    slot["current_ticket_id"] = str(cur_item["ticket_id"])
++                    nxt_repo = str(nxt.get("repo_key") or "")
++                    nxt_gp = core.plan_git_branch(idx, str(nxt["ticket_id"]), "", explicit_repo=nxt_repo)
++                    slot["current_ticket_id"] = str(nxt["ticket_id"])
++                    slot["current_repo_key"] = nxt_gp["repo_key"]
++                    slot["current_branch"] = nxt_gp["branch"]
+                     slot["busy_since_ts"] = time.time()
+                     slot["collector_pid"] = os.getpid()
+                     _save_pool_unlocked(data)
++                    cur_item = {**nxt, "git_plan": nxt_gp}
+                     continue
+                 slot["state"] = "IDLE"
+                 slot["current_ticket_id"] = ""
++                slot["current_repo_key"] = ""
++                slot["current_branch"] = ""
+                 slot["busy_since_ts"] = 0
+                 slot["collector_pid"] = 0
+                 _save_pool_unlocked(data)
+                 break
+-        return first_res
+-    except Exception as exc:
++    finally:
+         with _pool_lock():
+             data = _load_pool_unlocked()
+             slot = next(s for s in data["coworkers"] if int(s["index"]) == idx)
+-            slot["state"] = "IDLE"
+-            slot["current_ticket_id"] = ""
+-            slot["busy_since_ts"] = 0
+-            slot["collector_pid"] = 0
+-            _save_pool_unlocked(data)
+-        return {"ok": False, "index": idx, "name": f"Tentacle #{idx}", "error": str(exc), "routing": decision}
++            if slot.get("collector_pid") == os.getpid():
++                slot["state"] = "IDLE"
++                slot["current_ticket_id"] = ""
++                slot["current_repo_key"] = ""
++                slot["current_branch"] = ""
++                slot["busy_since_ts"] = 0
++                slot["collector_pid"] = 0
++                _save_pool_unlocked(data)
++
++    first = dict(results[0])
++    first["routing"] = decision
++    if len(results) > 1:
++        first["drained_followup_count"] = len(results) - 1
++        first["drained_results"] = results[1:]
++    return first
++
++
++def run_batch_async(
++    items: list[dict[str, Any]],
++    *,
++    tickets_db: Path = DEFAULT_TICKETS_DB,
++    sync_file: Path = DEFAULT_SYNC_FILE,
++    timeout_sec: int = 0,
++    idle_stale_sec: int = DEFAULT_IDLE_STALE_SEC,
++    dry_run: bool = False,
++    worker_exec_fn: Any = None,
++) -> dict[str, Any]:
++    """True async parallel multi-agent fan-out across all 8 Kraken arms simultaneously."""
++    if not items:
++        return {"ok": True, "count": 0, "results": []}
++    started = time.time()
++    max_w = max(1, min(MAX_CLOUD_COWORKERS, len(items)))
++
++    def _run_one(item: dict[str, Any]) -> dict[str, Any]:
++        return run_cloud_ticket(
++            ticket_id=str(item["ticket_id"]),
++            ticket_file=Path(str(item["ticket_file"])),
++            tier=str(item.get("tier") or "light"),
++            effort=str(item.get("effort") or "high"),
++            forced_tentacle=item.get("forced_tentacle"),
++            tickets_db=tickets_db,
++            sync_file=sync_file,
++            timeout_sec=timeout_sec,
++            idle_stale_sec=idle_stale_sec,
++            dry_run=dry_run,
++            allow_reopen=bool(item.get("allow_reopen", False)),
++            explicit_repo=str(item.get("repo_key") or ""),
++            worker_exec_fn=worker_exec_fn,
++        )
++
++    with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
++        futs = [pool.submit(_run_one, it) for it in items]
++        results = [f.result() for f in futs]
++
++    # Drain any items queued behind busy arms/repo locks until every arm queue is empty!
++    drained = drain_all_queues(
++        tickets_db=tickets_db,
++        sync_file=sync_file,
++        timeout_sec=timeout_sec,
++        idle_stale_sec=idle_stale_sec,
++        dry_run=dry_run,
++        worker_exec_fn=worker_exec_fn,
++    )
++    return {
++        "ok": all(bool(r.get("ok")) for r in results) and bool(drained.get("ok")),
++        "count": len(results),
++        "elapsed_s": round(time.time() - started, 2),
++        "results": results,
++        "drained": drained,
++    }
++
++
++def drain_all_queues(
++    *,
++    tickets_db: Path = DEFAULT_TICKETS_DB,
++    sync_file: Path = DEFAULT_SYNC_FILE,
++    timeout_sec: int = 0,
++    idle_stale_sec: int = DEFAULT_IDLE_STALE_SEC,
++    dry_run: bool = False,
++    worker_exec_fn: Any = None,
++) -> dict[str, Any]:
++    """Recover and execute any stranded queued tickets across idle arms in parallel."""
++    pending: list[tuple[int, dict[str, Any]]] = []
++    with _pool_lock():
++        data = _load_pool_unlocked()
++        _reclaim_stale_unlocked(data["coworkers"], time.time())
++        for cw in data["coworkers"]:
++            if cw.get("state") == "IDLE" and (cw.get("queue") or []):
++                q = list(cw["queue"])
++                cw["queue"] = []
++                for it in q:
++                    pending.append((int(cw["index"]), it))
++        _save_pool_unlocked(data)
++    if not pending:
++        return {"ok": True, "drained_count": 0, "results": []}
++
++    with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_CLOUD_COWORKERS, len(pending))) as pool:
++        futs = [
++            pool.submit(
++                run_cloud_ticket,
++                ticket_id=str(it["ticket_id"]),
++                ticket_file=Path(str(it["ticket_file"])),
++                tier=str(it.get("tier") or "light"),
++                effort=str(it.get("effort") or "high"),
++                forced_tentacle=idx,
++                tickets_db=tickets_db,
++                sync_file=sync_file,
++                timeout_sec=timeout_sec,
++                idle_stale_sec=idle_stale_sec,
++                dry_run=dry_run,
++                allow_reopen=bool(it.get("allow_reopen", False)),
++                explicit_repo=str(it.get("repo_key") or ""),
++                worker_exec_fn=worker_exec_fn,
++            )
++            for idx, it in pending
++        ]
++        results = [f.result() for f in futs]
++    return {"ok": all(bool(r.get("ok")) for r in results), "drained_count": len(results), "results": results}
+ 
+ 
+ def main(argv: list[str] | None = None) -> int:
+-    ap = argparse.ArgumentParser(description="8-Arm Persistent Cloud-Only IT-Department Kraken Pool (6 Light + 2 Medium)")
++    ap = argparse.ArgumentParser(description="Octopus-Biology Multi-Agent Async Kraken Pool v2.0")
+     sub = ap.add_subparsers(dest="cmd", required=True)
+     sub.add_parser("init-roster")
+     sub.add_parser("status")
++    sub.add_parser("health")
+     pcfg = sub.add_parser("configure")
+     pcfg.add_argument("--tentacle", type=int, required=True, choices=range(1, MAX_CLOUD_COWORKERS + 1))
+     pcfg.add_argument("--tier", choices=["light", "medium"], default=None)
+@@ -1414,6 +1648,17 @@
+     proute.add_argument("--ticket-id", required=True)
+     proute.add_argument("--text", required=True)
+     proute.add_argument("--tier", default="light", choices=["light", "medium"])
++    proute.add_argument("--repo", default="")
++    pgit = sub.add_parser("git-plan")
++    pgit.add_argument("--arm", type=int, default=1, choices=range(1, MAX_CLOUD_COWORKERS + 1))
++    pgit.add_argument("--ticket-id", required=True)
++    pgit.add_argument("--text", default="")
++    pgit.add_argument("--repo", default="")
++    phand = sub.add_parser("handoff")
++    phand.add_argument("--ticket-id", required=True)
++    phand.add_argument("--ticket-file", required=True)
++    phand.add_argument("--arm", type=int, default=2, choices=range(1, MAX_CLOUD_COWORKERS + 1))
++    phand.add_argument("--tickets-db", default=str(DEFAULT_TICKETS_DB))
+     passign = sub.add_parser("assign")
+     passign.add_argument("--tentacle", type=int, required=True, choices=range(1, MAX_CLOUD_COWORKERS + 1))
+     passign.add_argument("--ticket-id", required=True)
+@@ -1427,55 +1672,83 @@
+     pr.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh"])
+     pr.add_argument("--tickets-db", default=str(DEFAULT_TICKETS_DB))
+     pr.add_argument("--sync-file", default=str(DEFAULT_SYNC_FILE))
+-    pr.add_argument("--timeout-sec", type=int, default=0, help="0 = unbounded event-driven work-to-completion (default)")
+-    pr.add_argument("--idle-stale-sec", type=int, default=DEFAULT_IDLE_STALE_SEC, help="Dead-silence stale window when worker has 0 heartbeat/activity (default 1800s)")
++    pr.add_argument("--timeout-sec", type=int, default=0)
++    pr.add_argument("--idle-stale-sec", type=int, default=DEFAULT_IDLE_STALE_SEC)
++    pr.add_argument("--allow-reopen", action="store_true")
++    pr.add_argument("--repo", default="")
+     pr.add_argument("--dry-run", action="store_true")
++    pb = sub.add_parser("run-batch")
++    pb.add_argument("--manifest", required=True)
++    pb.add_argument("--tickets-db", default=str(DEFAULT_TICKETS_DB))
++    pb.add_argument("--sync-file", default=str(DEFAULT_SYNC_FILE))
++    pb.add_argument("--timeout-sec", type=int, default=0)
++    pb.add_argument("--dry-run", action="store_true")
++    pd = sub.add_parser("drain-queues")
++    pd.add_argument("--tickets-db", default=str(DEFAULT_TICKETS_DB))
++    pd.add_argument("--sync-file", default=str(DEFAULT_SYNC_FILE))
++    pd.add_argument("--dry-run", action="store_true")
+     args = ap.parse_args(argv)
+ 
+     if args.cmd == "init-roster":
+         res = init_roster()
+-        print(json.dumps(res, indent=2))
+-        return 0 if res.get("ok") else 1
+-    if args.cmd == "status":
+-        print(json.dumps(pool_status(), indent=2))
+-        return 0
+-    if args.cmd == "configure":
++    elif args.cmd == "status":
++        res = pool_status()
++    elif args.cmd == "health":
++        res = {"ok": True, "telemetry": TELEMETRY.summary(), "schema_version": 4}
++    elif args.cmd == "configure":
+         res = configure_tentacle(args.tentacle, tier=args.tier, effort=args.effort)
+-        print(json.dumps(res, indent=2))
+-        return 0 if res.get("ok") else 1
+-    if args.cmd == "route":
++    elif args.cmd == "route":
+         with _pool_lock():
+             data = _load_pool_unlocked()
+             _reclaim_stale_unlocked(data["coworkers"], time.time())
+             coworkers_copy = [dict(c) for c in data["coworkers"]]
+-        res = route_to_tentacle(args.ticket_id, args.text, coworkers_copy, requested_tier=args.tier)
+-        print(json.dumps(res, indent=2))
+-        return 0 if res.get("ok") else 1
+-    if args.cmd == "assign":
++        res = route_to_tentacle(args.ticket_id, args.text, coworkers_copy, requested_tier=args.tier, repo_key=args.repo)
++    elif args.cmd == "git-plan":
++        res = {"ok": True, **core.plan_git_branch(args.arm, args.ticket_id, args.text, explicit_repo=args.repo)}
++    elif args.cmd == "handoff":
++        tfile = Path(args.ticket_file)
++        raw = tfile.read_text(encoding="utf-8", errors="replace") if tfile.is_file() else ""
++        meta = _lookup_ticket_meta(Path(args.tickets_db), args.ticket_id)
++        gp = core.plan_git_branch(args.arm, args.ticket_id, raw)
++        res = core.build_5brain_handoff_bundle(
++            ticket_id=args.ticket_id,
++            channel_id=meta.get("channel_id", ""),
++            query=_extract_latest_reply(raw)[:400],
++            raw_ticket=raw,
++            worker_id=f"kraken-tentacle-{args.arm}",
++            arm_index=args.arm,
++            journal_slug=f"jarvis-tentacle-{args.arm}-context",
++            git_plan=gp,
++            out_dir=TENTACLES_ROOT / f"tentacle-{args.arm}" / "handoffs",
++            bridge_base_url=os.environ.get("LOCAL_BRIDGE_URL", ""),
++            bridge_token=os.environ.get("LOCAL_BRIDGE_TOKEN", ""),
++            telemetry=TELEMETRY,
++        )
++        res.pop("manifest", None)
++    elif args.cmd == "assign":
++        res = run_cloud_ticket(ticket_id=args.ticket_id, ticket_file=Path(args.ticket_file), effort=args.effort, forced_tentacle=args.tentacle, dry_run=args.dry_run)
++    elif args.cmd == "run-batch":
++        items = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
++        res = run_batch_async(items, tickets_db=Path(args.tickets_db), sync_file=Path(args.sync_file), timeout_sec=args.timeout_sec, dry_run=args.dry_run)
++    elif args.cmd == "drain-queues":
++        res = drain_all_queues(tickets_db=Path(args.tickets_db), sync_file=Path(args.sync_file), dry_run=args.dry_run)
++    else:
+         res = run_cloud_ticket(
+             ticket_id=args.ticket_id,
+             ticket_file=Path(args.ticket_file),
++            tier=args.tier,
+             effort=args.effort,
+-            forced_tentacle=args.tentacle,
++            tickets_db=Path(args.tickets_db),
++            sync_file=Path(args.sync_file),
++            timeout_sec=args.timeout_sec,
++            idle_stale_sec=args.idle_stale_sec,
+             dry_run=args.dry_run,
++            allow_reopen=args.allow_reopen,
++            explicit_repo=args.repo,
+         )
+-        print(json.dumps(res, indent=2))
+-        return 0 if res.get("ok") else 1
+-
+-    res = run_cloud_ticket(
+-        ticket_id=args.ticket_id,
+-        ticket_file=Path(args.ticket_file),
+-        tier=args.tier,
+-        effort=args.effort,
+-        tickets_db=Path(args.tickets_db),
+-        sync_file=Path(args.sync_file),
+-        timeout_sec=args.timeout_sec,
+-        idle_stale_sec=args.idle_stale_sec,
+-        dry_run=args.dry_run,
+-    )
+-    print(json.dumps(res, indent=2))
++    print(json.dumps(res, indent=2, ensure_ascii=False))
+     return 0 if res.get("ok") else 1
+ 
+ 
+ if __name__ == "__main__":
+-    raise SystemExit(main())
+\ No newline at end of file
++    raise SystemExit(main())

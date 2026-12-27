@@ -1,0 +1,48 @@
+{
+  "submission_id": "br_291ba02fbee9",
+  "type": "patch",
+  "from_session": "kraken-tentacle-2",
+  "ticket_id": "dc_1798384374410_9316",
+  "target": "host:~/.local/bin",
+  "host_paths": [
+    "/home/leviathan/.local/bin/kraken_octopus_core.py",
+    "/home/leviathan/.local/bin/jarvis_kraken_cloud_pool.py",
+    "/home/leviathan/.local/bin/jarvis_kraken_cns.py"
+  ],
+  "e2e_verdict": "12/12 PASSED",
+  "memory_proposal_id": "br_305e177848a0",
+  "files": {
+    "README_OCTOPUS_CNS_V2.md": {
+      "bytes": 5249,
+      "sha256": "8061f927b799a43dbc4f269fa8de94c598755b3f0b42cd319de78f8d84d45cae"
+    },
+    "e2e_verdict.json": {
+      "bytes": 3277,
+      "sha256": "13b1a659a5d1b526d3f42faab4b1af6018bfd6819c02e068fd9cb0b9ab77d56c"
+    },
+    "jarvis_kraken_cloud_pool.py": {
+      "bytes": 79057,
+      "sha256": "5e866bdde227316b5e5b813ff05f6f3e31d00382b0712d7370cabcf9a46bfe5b"
+    },
+    "jarvis_kraken_cloud_pool_v2.patch": {
+      "bytes": 106935,
+      "sha256": "e9d13ad09d62f78e3d474f0f84a87502c99e1eaebc52421d16f85bcef36e61c4"
+    },
+    "jarvis_kraken_cns.py": {
+      "bytes": 12296,
+      "sha256": "a5fe7682dfbef7412335eeaa97f8dcbbc1ee2e40027fa1312280b732c1b09ad0"
+    },
+    "jarvis_kraken_cns_v2.patch": {
+      "bytes": 7699,
+      "sha256": "56bfb6af724b554c9fcd832b464d51f2deeb594e19e5b41b189cd1e847fbd103"
+    },
+    "kraken_octopus_core.py": {
+      "bytes": 35300,
+      "sha256": "f067996bc1128d8a4fc78d6677beac22adf5c6a689ef91175d4410362cef86a7"
+    },
+    "test_kraken_octopus_overhaul.py": {
+      "bytes": 20051,
+      "sha256": "e76068b9ecc7edf69baf189d0e02e0e62e19eabf1e732e69032e96cfe5a4d8cc"
+    }
+  }
+}

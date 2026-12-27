@@ -1,0 +1,124 @@
+{
+  "passed": 12,
+  "total": 12,
+  "results": [
+    [
+      "T1_AST_ZERO_SWALLOWS_AND_FORCE",
+      true,
+      "silent=[] force=[]"
+    ],
+    [
+      "T2_CAS_RACE_AND_RESOLVED_GUARD",
+      true,
+      "winners=1 losers=7 reclaim=CAS_ALREADY_RESOLVED"
+    ],
+    [
+      "T3_FAIR_LOAD_BALANCE_ALL_8_ARMS",
+      true,
+      "light=[1, 2, 3, 4, 5, 6] med=[7, 8]"
+    ],
+    [
+      "T4_TRUE_ASYNC_PARALLEL_FANOUT",
+      true,
+      "ok=True wall=2.62s arms=[1, 2, 3, 4]"
+    ],
+    [
+      "T5_GIT_COLLISION_GUARD_AND_BRANCH_PLAN",
+      true,
+      "stage=stage0_repo_lock_serialize idx=3 branch=tentacle/3/dc_git_b"
+    ],
+    [
+      "T6_CRASH_SAFE_QUEUE_RECOVERY",
+      true,
+      "drained=1 status=resolved"
+    ],
+    [
+      "T7_MULTIPART_CHUNK_AND_UPLOAD_GUARD",
+      true,
+      "chunks=3 mp=True tok_blocked=True fences_balanced=True uploaded=['report_verify.txt']"
+    ],
+    [
+      "T8_SECRET_SCRUBBER_10_OF_10",
+      true,
+      "leaked=[] tested=10"
+    ],
+    [
+      "T9_5BRAIN_HANDOFF_V2_LIVE",
+      true,
+      "digest_len=10238 b3=True b4=True sticky_repos=['antigravity-cloud-factory']"
+    ],
+    [
+      "T10_LIVE_PARAGON_8090_ROUTING",
+      true,
+      "stage=stage1_paragon_semantic_override idx=3 score=0.9896 all={'Tentacle #3': 0.9896, 'Tentacle #5': 0.0049}"
+    ],
+    [
+      "T11_FABRIC_NO_FORCE_STEAL_FAIL_CLOSED",
+      true,
+      "ok=False err=FABRIC_LEASE_HELD_BY_OTHER_AGENT"
+    ],
+    [
+      "T12_CLI_DROP_IN_SMOKE",
+      true,
+      "status=0 health=0 git-plan=0"
+    ]
+  ],
+  "telemetry": {
+    "total_events": 5,
+    "counts": {
+      "delivery:ATTACHMENT_SECRET_DENIED": 1,
+      "fabric:LEASE_HELD_BY_OTHER_AGENT": 1,
+      "init:CNS_MODULE_UNAVAILABLE": 1,
+      "init:FABRIC_MODULE_UNAVAILABLE": 1,
+      "init:ORCHESTRATOR_UNAVAILABLE": 1
+    },
+    "recent": [
+      {
+        "at": "2026-12-27T15:32:20.930Z",
+        "level": "WARN",
+        "component": "init",
+        "code": "ORCHESTRATOR_UNAVAILABLE",
+        "ticket_id": "",
+        "worker_id": "",
+        "error": "No module named 'orchestrator'"
+      },
+      {
+        "at": "2026-12-27T15:32:20.933Z",
+        "level": "WARN",
+        "component": "init",
+        "code": "CNS_MODULE_UNAVAILABLE",
+        "ticket_id": "",
+        "worker_id": "",
+        "error": "No module named 'tencentdb_client'"
+      },
+      {
+        "at": "2026-12-27T15:32:20.934Z",
+        "level": "WARN",
+        "component": "init",
+        "code": "FABRIC_MODULE_UNAVAILABLE",
+        "ticket_id": "",
+        "worker_id": "",
+        "error": "No module named 'fabric_core'"
+      },
+      {
+        "at": "2026-12-27T15:32:36.974Z",
+        "level": "ERROR",
+        "component": "delivery",
+        "code": "ATTACHMENT_SECRET_DENIED",
+        "ticket_id": "",
+        "worker_id": "",
+        "error": ".discord-token"
+      },
+      {
+        "at": "2026-12-27T15:32:42.413Z",
+        "level": "ERROR",
+        "component": "fabric",
+        "code": "LEASE_HELD_BY_OTHER_AGENT",
+        "ticket_id": "dc_lease_conflict",
+        "worker_id": "kraken-tentacle-2",
+        "error": "{'ok': False, 'error': 'LEASE_HELD_BY_OTHER_AGENT', 'lease_holder': 'kraken-tentacle-1'}"
+      }
+    ],
+    "log_path": "/tmp/kraken_octopus_e2e_96hlbtni/kraken-telemetry.jsonl"
+  }
+}
