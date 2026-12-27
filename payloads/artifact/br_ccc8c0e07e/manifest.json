@@ -1,0 +1,11 @@
+{
+  "$schema": "agy.bridge-submission.v3",
+  "submission_id": "br_ccc8c0e07e",
+  "from_session": "kraken-tentacle-1",
+  "payload_type": "artifact",
+  "target": "",
+  "title": "Engineering Report: agent-computer v2.1.0 visual reflex upgrade",
+  "hostname": "devbox",
+  "created_at": "2026-12-27T11:06:06Z",
+  "payload_file": "engineering_report.md"
+}
