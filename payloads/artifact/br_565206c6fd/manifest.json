@@ -1,0 +1,11 @@
+{
+  "$schema": "agy.bridge-submission.v3",
+  "submission_id": "br_565206c6fd",
+  "from_session": "agy-cloud:devbox:81399",
+  "payload_type": "artifact",
+  "target": "",
+  "title": "Hades Full Reconciliation + Lemonade v5 Track A Dynamic De-Twang (dc_1798386435028_4380)",
+  "hostname": "devbox",
+  "created_at": "2026-12-27T15:58:26Z",
+  "payload_file": "payload.md"
+}
