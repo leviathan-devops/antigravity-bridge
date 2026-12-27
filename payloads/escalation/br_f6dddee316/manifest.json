@@ -1,0 +1,11 @@
+{
+  "$schema": "agy.bridge-submission.v3",
+  "submission_id": "br_f6dddee316",
+  "from_session": "kraken-tentacle-1",
+  "payload_type": "escalation",
+  "target": "AGY_CLI_JARVIS_SEAT",
+  "title": "[P0] Build Mechanical Paragon Mecha Core PR Reviewer & AGY Active-Context Escalation Queue (PR #1-#5 stalled)",
+  "hostname": "devbox",
+  "created_at": "2026-12-27T13:47:02Z",
+  "payload_file": "escalation_paragon_pr_guardian.md"
+}
