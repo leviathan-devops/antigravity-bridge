@@ -1,0 +1,2375 @@
+diff --git a/packages/discord-context-fabric/crash_test_battery.py b/packages/discord-context-fabric/crash_test_battery.py
+index 4531a92..a25b8f7 100644
+--- a/packages/discord-context-fabric/crash_test_battery.py
++++ b/packages/discord-context-fabric/crash_test_battery.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import json
+ import os
++import shutil
+ import sqlite3
+ import stat
+ import subprocess
+@@ -19,6 +20,8 @@ import time
+ import urllib.error
+ import urllib.parse
+ import urllib.request
++from datetime import datetime
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -39,16 +42,44 @@ def _pct(vals: list[float], p: float) -> float:
+     return round(s[idx], 2)
+ 
+ 
+-def _synth_tokens() -> list[tuple[str, str]]:
+-    """Construct synthetic token-shaped fixtures at runtime (no literals on disk)."""
++def _synth_tokens() -> list[tuple[str, str, str]]:
++    """Construct synthetic token-shaped fixtures at runtime (no literals on disk).
++
++    Returns list of (label, raw_text, secret_needle) tuples.
++    """
++    api = "-".join(["sk", "ant", "api03", "TESTFIXTURE" + "A" * 20])
++    gh = "_".join(["ghp", "TESTFIXTURE" + "B" * 24])
++    goog = "AI" + "zaSy" + "TESTFIXTURE" + "C" * 22
++    dc = ".".join(["M" + "T" + "Q" * 22, "G1aBcD", "X" * 30])
++    oauth = "ya" + "29." + "a0ARrdaM" + "9" * 22
++    svc = "_".join(["tsai", "fixture", "9" * 18])
++    bearer_val = "eyJ" + "Z" * 32
++    aws = "AK" + "IA" + "TESTFIXTURE" + "9" * 5
++    pem_body = "MIIEpAIBAAKCAQEA" + "Q" * 32
++    pem_dash = "-" * 5
++    pem_hdr = pem_dash + "BEGIN " + "RSA " + "PRIVATE " + "KEY" + pem_dash
++    pem_ftr = pem_dash + "END " + "RSA " + "PRIVATE " + "KEY" + pem_dash
++    pem = f"{pem_hdr}\n{pem_body}\n{'R' * 32}\n{pem_ftr}"
++    api_env_val = "synthApiEnvVal" + "7" * 8
++    sec_env_val = "synthSecEnvVal" + "8" * 8
++    acc_env_val = "synthAccTokVal" + "5" * 8
++    priv_env_val = "synthPrivKeyVal" + "4" * 8
++    bot_env_val = "synthBotTokVal" + "6" * 8
+     return [
+-        ("api", "-".join(["sk", "ant", "api03", "TESTFIXTURE" + "A" * 20])),
+-        ("gh", "_".join(["ghp", "TESTFIXTURE" + "B" * 24])),
+-        ("goog", "AI" + "zaSy" + "TESTFIXTURE" + "C" * 22),
+-        ("dc", ".".join(["M" + "T" + "Q" * 22, "G1aBcD", "X" * 30])),
+-        ("oauth", "ya" + "29." + "a0ARrdaM" + "9" * 22),
+-        ("svc", "_".join(["tsai", "fixture", "9" * 18])),
+-        ("bearer", "Bearer " + "eyJ" + "Z" * 32),
++        ("api", api, api),
++        ("gh", gh, gh),
++        ("goog", goog, goog),
++        ("dc", dc, dc),
++        ("oauth", oauth, oauth),
++        ("svc", svc, svc),
++        ("bearer", "Bearer " + bearer_val, bearer_val),
++        ("aws", aws, aws),
++        ("pem", pem, pem_body),
++        ("env_api_key", f"API_KEY={api_env_val}", api_env_val),
++        ("env_secret_key", f'SECRET_KEY="{sec_env_val}"', sec_env_val),
++        ("env_access_token", f'{{"access_token": "{acc_env_val}"}}', acc_env_val),
++        ("env_private_key", f"PRIVATE_KEY: {priv_env_val}", priv_env_val),
++        ("env_bot_token", f"DISCORD_BOT_TOKEN={bot_env_val}", bot_env_val),
+     ]
+ 
+ 
+@@ -87,24 +118,34 @@ def _http_call(
+             return e.code, {"ok": False, "raw": raw[:300]}
+ 
+ 
+-def test_l0_static_and_scrubber(tmp_dir: Path) -> dict[str, Any]:
++def test_l0_static_and_scrubber(tmp_dir: Path, *, require_prod_db: bool = True) -> dict[str, Any]:
+     prod_db = fc.DEFAULT_FABRIC_DB
+-    assert prod_db.is_file(), f"prod DB missing: {prod_db}"
+-    mode = stat.S_IMODE(prod_db.stat().st_mode)
+-    assert mode == 0o600, f"expected 0600 on prod DB, got {oct(mode)}"
+-    st = fc.channel_status()
+-    assert st["ok"] and st["channels_count"] >= 10 and st["total_events"] >= 600 and st["total_fts_rows"] >= 1000, st
+-    con = sqlite3.connect(str(prod_db))
+-    jm = con.execute("PRAGMA journal_mode").fetchone()[0].lower()
+-    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+-    con.close()
+-    assert jm == "wal", f"expected wal, got {jm}"
+-    req_tables = {"channels", "channel_events", "channel_warm_digests", "ticket_capsules", "ticket_turns", "channel_locks", "fabric_fts"}
+-    assert req_tables.issubset(tables), f"missing tables: {req_tables - tables}"
++    prod_meta: dict[str, Any] = {}
++    if prod_db.is_file():
++        mode = stat.S_IMODE(prod_db.stat().st_mode)
++        assert mode == 0o600, f"expected 0600 on prod DB, got {oct(mode)}"
++        st = fc.channel_status()
++        assert st["ok"] and st["channels_count"] >= 10 and st["total_events"] >= 600 and st["total_fts_rows"] >= 1000, st
++        con = sqlite3.connect(str(prod_db))
++        jm = con.execute("PRAGMA journal_mode").fetchone()[0].lower()
++        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
++        con.close()
++        assert jm == "wal", f"expected wal, got {jm}"
++        req_tables = {"channels", "channel_events", "channel_warm_digests", "ticket_capsules", "ticket_turns", "channel_locks", "fabric_fts"}
++        assert req_tables.issubset(tables), f"missing tables: {req_tables - tables}"
++        prod_meta = {
++            "prod_wal": jm,
++            "prod_mode": oct(mode),
++            "prod_channels": st["channels_count"],
++            "prod_events": st["total_events"],
++            "prod_fts": st["total_fts_rows"],
++        }
++    elif require_prod_db:
++        raise AssertionError(f"prod DB missing: {prod_db}")
+ 
+     db = tmp_dir / "l0_scrub.sqlite"
+     synth = _synth_tokens()
+-    poison = "Synthetic scrubber probe: " + " | ".join(v for _, v in synth)
++    poison = "Synthetic scrubber_canary_L0 probe:\n" + "\n".join(raw_v for _, raw_v, _ in synth)
+     fc.ingest_event(
+         channel_id="ch_l0",
+         channel_name="l0-scrub",
+@@ -123,21 +164,52 @@ def test_l0_static_and_scrubber(tmp_dir: Path) -> dict[str, Any]:
+     cm = fc.commit_resolution(ticket_id="dc_l0_1", agent_id="agent-b", outcome_card_md=poison, enable_tdai=False, db_path=db)
+     assert cm["ok"]
+ 
++    # Verify WAL + schema + permissions on the real isolated SQLite DB as well
++    iso_mode = stat.S_IMODE(db.stat().st_mode)
++    assert iso_mode == 0o600, f"expected 0600 on isolated DB, got {oct(iso_mode)}"
++    con_chk = sqlite3.connect(str(db))
++    iso_jm = con_chk.execute("PRAGMA journal_mode").fetchone()[0].lower()
++    iso_tables = {r[0] for r in con_chk.execute("SELECT name FROM sqlite_master WHERE type='table'")}
++    con_chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
++    con_chk.close()
++    assert iso_jm == "wal", f"expected wal on isolated DB, got {iso_jm}"
++    req_tables = {"channels", "channel_events", "channel_warm_digests", "ticket_capsules", "ticket_turns", "channel_locks", "fabric_fts"}
++    assert req_tables.issubset(iso_tables), f"missing tables: {req_tables - iso_tables}"
++
++    # Verify mounted packet, FTS5 search results, transfer packet, and raw SQLite + WAL bytes have 0 secret leaks!
++    m_post = fc.mount_context(channel_id="ch_l0", ticket_id="dc_l0_1", agent_id="agent-ro", read_only=True, enable_tdai=False, db_path=db)
++    assert m_post["ok"]
++    fts_canary = fc.search_cold(query="scrubber_canary_L0", channel_id="ch_l0", limit=20, db_path=db)
++    assert fts_canary["ok"] and fts_canary["count"] >= 1, fts_canary
++
+     raw_bytes = db.read_bytes().decode("latin1", errors="ignore")
++    wal_path = Path(str(db) + "-wal")
++    if wal_path.is_file():
++        raw_bytes += wal_path.read_bytes().decode("latin1", errors="ignore")
+     tr_json = json.dumps(tr)
+-    for label, tok in synth:
+-        needle = tok.replace("Bearer ", "")
+-        assert needle not in raw_bytes, f"RAW TOKEN LEAKED INTO SQLITE ({label})"
++    m_json = json.dumps(m_post)
++    fts_json = json.dumps(fts_canary)
++    for label, _, needle in synth:
++        assert needle not in raw_bytes, f"RAW TOKEN LEAKED INTO SQLITE/WAL ({label})"
+         assert needle not in tr_json, f"RAW TOKEN LEAKED INTO TRANSFER PACKET ({label})"
++        assert needle not in m_json, f"RAW TOKEN LEAKED INTO MOUNTED PACKET ({label})"
++        assert needle not in fts_json, f"RAW TOKEN LEAKED INTO FTS5 RESULTS ({label})"
++        fts_direct = fc.search_cold(query=needle[:20], channel_id="ch_l0", limit=5, db_path=db)
++        assert fts_direct["ok"] and fts_direct["count"] == 0, f"RAW SECRET INDEXED IN FTS5 ({label}): {fts_direct}"
++
++    # Verify expected redaction markers are present and scrubber is idempotent
++    for marker in ("[REDACTED_AWS_KEY]", "[REDACTED_PEM_KEY]", "[REDACTED_SECRET]", "[REDACTED_API_KEY]"):
++        assert marker in m_post["rendered_packet_md"], f"Missing expected marker {marker}"
++    scrubbed_once = fc.scrub_secrets(poison)
++    assert fc.scrub_secrets(scrubbed_once) == scrubbed_once, "scrub_secrets is not idempotent!"
+ 
+     return {
+         "pass": True,
+-        "prod_wal": jm,
+-        "prod_mode": oct(mode),
+-        "prod_channels": st["channels_count"],
+-        "prod_events": st["total_events"],
+-        "prod_fts": st["total_fts_rows"],
++        **prod_meta,
++        "isolated_wal": iso_jm,
++        "isolated_mode": oct(iso_mode),
+         "patterns_tested": len(synth),
++        "fts_canary_hits": fts_canary["count"],
+         "raw_leaks": 0,
+     }
+ 
+@@ -219,7 +291,140 @@ def test_l1_isolation_leases_locks_transfer(tmp_dir: Path) -> dict[str, Any]:
+     }
+ 
+ 
+-def test_l2_live_8090_compaction_and_tdai(tmp_dir: Path) -> dict[str, Any]:
++def test_l1b_plug2b_lock_and_plug4_hygiene(tmp_dir: Path) -> dict[str, Any]:
++    """Plug #2b (fail-closed lock_keys + TTL clamp) & Plug #4 (idempotent mount, no dummy rows, echo strip)."""
++    db = tmp_dir / "l1b_plugs2b_4.sqlite"
++
++    # ── Plug #2b: claim_lock strict validation & TTL clamping ──
++    bad_lock_inputs: list[Any] = [
++        [],
++        [""],
++        ["   "],
++        ["file:ok.py", ""],
++        ["file:ok.py", "   "],
++        ["file:"],
++        [":orphan"],
++        ["file:../etc/passwd"],
++        ["bad key spaces"],
++        ["bad\nnewline"],
++        [None],
++        None,
++        "file:bare-string.py",
++    ]
++    rejected_bad_keys = 0
++    for bad in bad_lock_inputs:
++        res = fc.claim_lock(channel_id="ch_p2b", ticket_id="dc_p2b", holder_agent="tentacle-8", lock_keys=bad, db_path=db)
++        assert res["ok"] is False and res.get("error") == "INVALID_LOCK_KEYS", (bad, res)
++        rejected_bad_keys += 1
++
++    # Confirm 0 rows written to channel_locks after all invalid calls
++    con = fc.open_db(db)
++    assert con.execute("SELECT COUNT(*) FROM channel_locks").fetchone()[0] == 0
++    con.close()
++
++    # Clamp ttl_sec strictly to [30, 3600]: -5 -> 30, 0 -> 30, 999999 -> 3600, 600 -> 600
++    r_neg = fc.claim_lock(channel_id="ch_p2b", ticket_id="dc_p2b", holder_agent="tentacle-8", lock_keys=["file:ttl_neg.py"], ttl_sec=-5, db_path=db)
++    r_zero = fc.claim_lock(channel_id="ch_p2b", ticket_id="dc_p2b", holder_agent="tentacle-8", lock_keys=["file:ttl_zero.py"], ttl_sec=0, db_path=db)
++    r_huge = fc.claim_lock(channel_id="ch_p2b", ticket_id="dc_p2b", holder_agent="tentacle-8", lock_keys=["file:ttl_huge.py"], ttl_sec=999999, db_path=db)
++    r_mid = fc.claim_lock(channel_id="ch_p2b", ticket_id="dc_p2b", holder_agent="tentacle-8", lock_keys=["file:ttl_mid.py"], ttl_sec=600, db_path=db)
++    assert r_neg["ok"] and r_neg["ttl_sec"] == 30, r_neg
++    assert r_zero["ok"] and r_zero["ttl_sec"] == 30, r_zero
++    assert r_huge["ok"] and r_huge["ttl_sec"] == 3600, r_huge
++    assert r_mid["ok"] and r_mid["ttl_sec"] == 600, r_mid
++
++    con = fc.open_db(db)
++    lock_rows = {
++        r["lock_key"]: (r["acquired_at"], r["expires_at"])
++        for r in con.execute("SELECT lock_key, acquired_at, expires_at FROM channel_locks WHERE channel_id = 'ch_p2b'").fetchall()
++    }
++    con.close()
++    for k, expected_s in [("file:ttl_neg.py", 30), ("file:ttl_zero.py", 30), ("file:ttl_huge.py", 3600), ("file:ttl_mid.py", 600)]:
++        acq_s, exp_s = lock_rows[k]
++        dt = (datetime.fromisoformat(exp_s.replace("Z", "+00:00")) - datetime.fromisoformat(acq_s.replace("Z", "+00:00"))).total_seconds()
++        assert abs(dt - expected_s) < 1.5, f"TTL mismatch for {k}: got {dt}s expected {expected_s}s"
++
++    # ── Plug #4a: Refuse auto-creating dummy channels / ticket_capsules rows ──
++    dummy_db = tmp_dir / "l1b_dummy.sqlite"
++    invalid_cids = ["", "   ", "000000000000000000", "999999999999999999", "../escape", "dm:12345", "dm_999", "null", "123"]
++    for bad_cid in invalid_cids:
++        rm = fc.mount_context(channel_id=bad_cid, ticket_id="dc_dummy", agent_id="tentacle-8", enable_tdai=False, db_path=dummy_db)
++        assert rm["ok"] is False and rm.get("error") == "INVALID_CHANNEL_ID", (bad_cid, rm)
++        ri = fc.ingest_event(channel_id=bad_cid, author_id="u", author_name="op", content="bad cid", db_path=dummy_db)
++        assert ri["ok"] is False and ri.get("error") == "INVALID_CHANNEL_ID", (bad_cid, ri)
++    for dm_kw in [
++        {"channel_id": "1477514771187109981"},
++        {"channel_id": "ch_dm_scope", "scope": "dm"},
++        {"channel_id": "ch_dm_flag", "is_private_dm": True},
++        {"channel_id": "ch_dm_local", "guild_id": "", "owner_bot_id": fc.JARVIS_LOCAL_BOT_ID},
++    ]:
++        try:
++            fc.mount_context(ticket_id="dc_dm", agent_id="tentacle-8", enable_tdai=False, db_path=dummy_db, **dm_kw)
++            raise AssertionError(f"DM mount NOT blocked: {dm_kw}")
++        except PermissionError as exc:
++            assert "FABRIC_PRIVATE_DM_ISOLATION_REFUSED" in str(exc)
++    # read_only mount on nonexistent valid channel must ALSO leave 0 rows
++    ro_empty = fc.mount_context(channel_id="ch_never_seen", ticket_id="dc_ro_only", agent_id="tentacle-8", read_only=True, enable_tdai=False, db_path=dummy_db)
++    assert ro_empty["ok"] and ro_empty["ticket_capsule"] is None
++    con = fc.open_db(dummy_db)
++    dummy_ch_count = con.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
++    dummy_cap_count = con.execute("SELECT COUNT(*) FROM ticket_capsules").fetchone()[0]
++    con.close()
++    assert dummy_ch_count == 0 and dummy_cap_count == 0, f"Dummy rows leaked! channels={dummy_ch_count} capsules={dummy_cap_count}"
++
++    # ── Plug #4b: Same-holder active double mount_context() is idempotent ──
++    fc.ingest_event(channel_id="ch_idem", channel_name="idem-ch", ticket_id="dc_idem_1", author_id="u", author_name="op", content="Initial ticket turn", db_path=db)
++    m1 = fc.mount_context(channel_id="ch_idem", ticket_id="dc_idem_1", agent_id="kraken-tentacle-8", lease_ttl_sec=60, enable_tdai=False, db_path=db)
++    time.sleep(0.05)
++    m2 = fc.mount_context(channel_id="ch_idem", ticket_id="dc_idem_1", agent_id="kraken-tentacle-8", lease_ttl_sec=180, enable_tdai=False, db_path=db)
++    assert m1["ok"] and m2["ok"]
++    assert m1["lease_version"] == 1 and m2["lease_version"] == 1, f"Same-holder double mount bumped lease_version: {m1['lease_version']} -> {m2['lease_version']}"
++    assert m2["ticket_capsule"]["lease_expires_at"] > m1["ticket_capsule"]["lease_expires_at"], "lease_expires_at did not extend on idempotent mount"
++    # New holder acquisition DOES bump lease_version
++    m3 = fc.mount_context(channel_id="ch_idem", ticket_id="dc_idem_1", agent_id="kraken-tentacle-7", force_steal=True, enable_tdai=False, db_path=db)
++    assert m3["ok"] and m3["lease_version"] == 2, m3
++    # Freeze -> reopen from RESOLVED_FROZEN DOES bump lease_version
++    fc.commit_resolution(ticket_id="dc_idem_1", agent_id="kraken-tentacle-7", outcome_card_md="Resolved cleanly", enable_tdai=False, db_path=db)
++    m4 = fc.mount_context(channel_id="ch_idem", ticket_id="dc_idem_1", agent_id="kraken-tentacle-7", enable_tdai=False, db_path=db)
++    assert m4["ok"] and m4["lease_version"] == 3 and m4["ticket_capsule"]["reopened_now"] is True, m4
++
++    # ── Plug #4c: Echo strip inside ingest_event() leaves 0 echo markers in channel_events/turns/FTS ──
++    echo_payload = (
++        "[reply from @sharkemperor369] Verify mount echo stripping <TICKET_ID=dc_idem_1>\n\n"
++        "=== [CONTEXT_FABRIC_MOUNT] ===\n"
++        "### DISCORD CONTEXT FABRIC PACKET (`#idem-ch` · `ch_idem`)\n"
++        "ECHO_LEAK_CANARY_4419\n"
++    )
++    ing_echo = fc.ingest_event(channel_id="ch_idem", ticket_id="dc_idem_1", author_id="op", author_name="sharkemperor369", content=echo_payload, db_path=db)
++    assert ing_echo["ok"] and ing_echo.get("inserted") is True, ing_echo
++    pure_echo = "=== [CONTEXT_FABRIC_MOUNT] ===\n### DISCORD CONTEXT FABRIC PACKET\nPURE_ECHO_CANARY_9912"
++    ing_pure = fc.ingest_event(channel_id="ch_idem", author_id="op", author_name="op", content=pure_echo, db_path=db)
++    assert ing_pure["ok"] and ing_pure.get("skipped") == "empty_content", ing_pure
++
++    con = fc.open_db(db)
++    ev_contents = [r[0] for r in con.execute("SELECT content FROM channel_events WHERE channel_id = 'ch_idem'").fetchall()]
++    turn_contents = [r[0] for r in con.execute("SELECT content FROM ticket_turns WHERE ticket_id = 'dc_idem_1'").fetchall()]
++    fts_contents = [r[0] for r in con.execute("SELECT content FROM fabric_fts WHERE channel_id = 'ch_idem'").fetchall()]
++    con.close()
++    for rows_list, label in [(ev_contents, "channel_events"), (turn_contents, "ticket_turns"), (fts_contents, "fabric_fts")]:
++        blob = "\n".join(rows_list)
++        assert "CONTEXT_FABRIC_MOUNT" not in blob, f"Echo marker leaked into {label}"
++        assert "ECHO_LEAK_CANARY_4419" not in blob, f"Echo body leaked into {label}"
++        assert "PURE_ECHO_CANARY_9912" not in blob, f"Pure echo leaked into {label}"
++    assert any("Verify mount echo stripping" in s for s in ev_contents), "Real operator text lost during echo strip!"
++    assert fc.search_cold(query="ECHO_LEAK_CANARY_4419", channel_id="ch_idem", db_path=db)["count"] == 0
++
++    return {
++        "pass": True,
++        "bad_lock_keys_rejected": rejected_bad_keys,
++        "ttl_clamps_verified": {"-5": 30, "0": 30, "999999": 3600, "600": 600},
++        "dummy_rows_created": 0,
++        "same_holder_lease_version_stable": True,
++        "reopen_bumps_lease_version": True,
++        "echo_markers_in_channel_events": 0,
++    }
++
++
++def test_l2_live_8090_compaction_and_tdai(tmp_dir: Path, *, require_host_tdai: bool = True) -> dict[str, Any]:
+     db = tmp_dir / "l2_compact.sqlite"
+     ch_id = "1585370614649196685"
+     for i in range(25):
+@@ -232,12 +437,13 @@ def test_l2_live_8090_compaction_and_tdai(tmp_dir: Path) -> dict[str, Any]:
+             content=f"Testing milestone #{i}: Context Fabric WAL FTS5 verification event token_unique_L2_{i} deciding strict isolation.",
+             db_path=db,
+         )
+-    res = fc.compact_channel(channel_id=ch_id, keep_hot_events=12, enable_tdai=True, db_path=db)
++    res = fc.compact_channel(channel_id=ch_id, keep_hot_events=12, enable_tdai=require_host_tdai, db_path=db)
+     assert res["ok"] and res.get("compacted") is True, res
+     assert res["paragon_scored"] >= 1, f"Live :8090 scoring failed/skipped: {res}"
+     assert res["rolled_events"] >= 10 and res["remaining_hot"] <= 12, res
+-    assert res["tdai_agent_id"], f"Per-channel TDAI agent not created: {res}"
+-    assert res["tdai_msg_id"], f"Per-channel TDAI Warm digest not stored: {res}"
++    if require_host_tdai:
++        assert res["tdai_agent_id"], f"Per-channel TDAI agent not created: {res}"
++        assert res["tdai_msg_id"], f"Per-channel TDAI Warm digest not stored: {res}"
+ 
+     t0 = time.monotonic()
+     hit = fc.search_cold(query="token_unique_L2_3", channel_id=ch_id, db_path=db)
+@@ -256,6 +462,126 @@ def test_l2_live_8090_compaction_and_tdai(tmp_dir: Path) -> dict[str, Any]:
+     }
+ 
+ 
++def test_l2b_plug6_tdai_recall_and_channel_names(tmp_dir: Path) -> dict[str, Any]:
++    """Plug #6: dual L0+L1 Brain-1 :8420 TDAI recall (tdai_hits > 0) + backfill_channel_names & ingest hydration."""
++    conv_store: dict[str, list[str]] = {}
++    atomic_store: dict[str, list[str]] = {
++        "agt-l1-atomic-only": ["[atomic L1] Operator ruling on ch:ch_l1_only: enforce strict zero-regex intent classification"]
++    }
++    agents_store: list[dict[str, str]] = []
++    endpoints_hit: list[str] = []
++
++    class Brain1WireHandler(BaseHTTPRequestHandler):
++        def log_message(self, fmt: str, *args: Any) -> None:
++            pass
++
++        def do_POST(self) -> None:
++            n = int(self.headers.get("Content-Length", "0"))
++            body = json.loads(self.rfile.read(n).decode("utf-8"))
++            if self.path == "/v3/meta/agent/list":
++                self._send({"code": 0, "data": {"agents": agents_store}})
++            elif self.path == "/v3/meta/agent/create":
++                aid = f"agt-ch-{len(agents_store) + 1}"
++                agents_store.append({"agent_id": aid, "name": body["name"]})
++                self._send({"code": 0, "data": {"agent_id": aid}})
++            elif self.path == "/v3/conversation/add":
++                aid = body["agent_id"]
++                for m in body.get("messages", []):
++                    conv_store.setdefault(aid, []).append(m["content"])
++                self._send({"code": 0, "data": {"accepted_ids": [f"msg-{len(conv_store[aid])}"]}})
++            elif self.path == "/v3/conversation/search":
++                endpoints_hit.append(self.path)
++                aid = body["agent_id"]
++                q = str(body.get("query") or "").lower()
++                toks = [t for t in q.split() if len(t) >= 3]
++                matches = [{"content": c} for c in conv_store.get(aid, []) if any(t in c.lower() for t in toks)]
++                self._send({"code": 0, "data": {"messages": matches[: int(body.get("limit", 8))]}})
++            elif self.path == "/v3/atomic/search":
++                endpoints_hit.append(self.path)
++                aid = body["agent_id"]
++                q = str(body.get("query") or "").lower()
++                toks = [t for t in q.split() if len(t) >= 3]
++                matches = [{"memory": c} for c in atomic_store.get(aid, []) if any(t in c.lower() for t in toks)]
++                self._send({"code": 0, "data": {"items": matches[: int(body.get("limit", 8))]}})
++            else:
++                self.send_response(404)
++                self.end_headers()
++
++        def _send(self, obj: dict[str, Any]) -> None:
++            raw = json.dumps(obj).encode("utf-8")
++            self.send_response(200)
++            self.send_header("Content-Type", "application/json")
++            self.send_header("Content-Length", str(len(raw)))
++            self.end_headers()
++            self.wfile.write(raw)
++
++    srv = ThreadingHTTPServer(("127.0.0.1", 0), Brain1WireHandler)
++    port = srv.server_address[1]
++    t = threading.Thread(target=srv.serve_forever, daemon=True)
++    t.start()
++    prev_url = os.environ.get("FABRIC_TDAI_CORE_URL")
++    os.environ["FABRIC_TDAI_CORE_URL"] = f"http://127.0.0.1:{port}"
++    try:
++        db = tmp_dir / "l2b_plug6.sqlite"
++        # 1. Per-channel TDAI write + recall (both direct lexical match AND non-overlapping query channel fallback)
++        fc.ingest_event(channel_id="ch_tdai_p6", channel_name="p6-terminal", ticket_id="dc_p6_1", author_id="u", author_name="op", content="Harden WAL locking", db_path=db)
++        cm = fc.commit_resolution(ticket_id="dc_p6_1", agent_id="kraken-tentacle-8", outcome_card_md="Hardened WAL locking and verified 0 regressions.", enable_tdai=True, db_path=db)
++        assert cm["ok"] and cm["tdai_msg_id"], cm
++        m_direct = fc.mount_context(channel_id="ch_tdai_p6", agent_id="kraken-tentacle-8", query="WAL locking", read_only=True, enable_tdai=True, db_path=db)
++        assert m_direct["ok"] and len(m_direct["tdai_hits"]) >= 1, m_direct
++        # Non-overlapping query MUST still return tdai_hits > 0 via channel-scoped fallback (`ch:<channel_id>`)
++        m_fallback = fc.mount_context(channel_id="ch_tdai_p6", agent_id="kraken-tentacle-8", query="unrelated wording xyzzy", read_only=True, enable_tdai=True, db_path=db)
++        assert m_fallback["ok"] and len(m_fallback["tdai_hits"]) >= 1, m_fallback
++        # L1 atomic-only agent MUST return tdai_hits > 0 via /v3/atomic/search
++        l1_hits = fc._recall_channel_tdai("agt-l1-atomic-only", "zero-regex", limit=5, channel_id="ch_l1_only")
++        assert len(l1_hits) >= 1 and "atomic L1" in l1_hits[0], l1_hits
++        # Empty agent honestly returns 0 hits
++        empty_hits = fc._recall_channel_tdai("agt-empty-none", "anything", limit=5, channel_id="ch_none")
++        assert empty_hits == [], empty_hits
++        assert "/v3/conversation/search" in endpoints_hit and "/v3/atomic/search" in endpoints_hit, endpoints_hit
++
++        # 2. Automatic channel_name hydration on ingest + CHANNELS.md auto-lookup + backfill_channel_names()
++        fc.ingest_event(channel_id="1585640052783055034", author_id="u", author_name="op", content="Auto hydrate from CHANNELS.md", db_path=db)
++        assert fc.channel_status(channel_id="1585640052783055034", db_path=db)["channel"]["channel_name"] == "jarvis-cloud-terminal"
++
++        fc.ingest_event(channel_id="ch_hydrate_live", author_id="u", author_name="op", content="First msg without name", db_path=db)
++        assert fc.channel_status(channel_id="ch_hydrate_live", db_path=db)["channel"]["channel_name"] == ""
++        fc.ingest_event(channel_id="ch_hydrate_live", channel_name="#hydrated-terminal", author_id="u", author_name="op", content="Second msg with name", db_path=db)
++        assert fc.channel_status(channel_id="ch_hydrate_live", db_path=db)["channel"]["channel_name"] == "hydrated-terminal"
++        fc.ingest_event(channel_id="ch_hydrate_live", channel_name="", author_id="u", author_name="op", content="Third msg blank name", db_path=db)
++        assert fc.channel_status(channel_id="ch_hydrate_live", db_path=db)["channel"]["channel_name"] == "hydrated-terminal"
++
++        fc.ingest_event(channel_id="ch_bf_tkt", author_id="u", author_name="op", content="From tickets DB", db_path=db)
++        fc.ingest_event(channel_id="ch_bf_map", author_id="u", author_name="op", content="From explicit map", db_path=db)
++        tdb = tmp_dir / "p6_tickets.sqlite"
++        tcon = sqlite3.connect(str(tdb))
++        tcon.execute("CREATE TABLE tickets (channel_id TEXT, channel_name TEXT, created_at TEXT)")
++        tcon.execute("INSERT INTO tickets VALUES ('ch_bf_tkt', 'tickets-hydrated', '2026-12-27T00:00:00Z')")
++        tcon.commit()
++        tcon.close()
++        bf = fc.backfill_channel_names(name_map={"ch_bf_map": "#map-hydrated"}, tickets_db_path=tdb, db_path=db)
++        assert bf["ok"] and bf["updated"] == 2 and bf["remaining_blank"] == [], bf
++        assert fc.channel_status(channel_id="ch_bf_tkt", db_path=db)["channel"]["channel_name"] == "tickets-hydrated"
++        assert fc.channel_status(channel_id="ch_bf_map", db_path=db)["channel"]["channel_name"] == "map-hydrated"
++
++        return {
++            "pass": True,
++            "tdai_direct_hits": len(m_direct["tdai_hits"]),
++            "tdai_fallback_hits": len(m_fallback["tdai_hits"]),
++            "tdai_l1_atomic_hits": len(l1_hits),
++            "tdai_endpoints_verified": sorted(set(endpoints_hit)),
++            "channels_md_auto_hydrated": True,
++            "ingest_auto_hydrated": True,
++            "backfill_updated": bf["updated"],
++        }
++    finally:
++        if prev_url is None:
++            os.environ.pop("FABRIC_TDAI_CORE_URL", None)
++        else:
++            os.environ["FABRIC_TDAI_CORE_URL"] = prev_url
++        srv.shutdown()
++
++
+ def test_l3_cold_reopen_hydration(tmp_dir: Path) -> dict[str, Any]:
+     db = tmp_dir / "l3_reopen.sqlite"
+     fc.ingest_event(channel_id="ch_l3", channel_name="l3-reopen", ticket_id="dc_reopen_1", author_id="op", author_name="op", content="Fix webhook race on port 8789", db_path=db)
+@@ -326,31 +652,43 @@ def test_l4_privacy_firewall_dual_runtime(tmp_dir: Path) -> dict[str, Any]:
+             py_blocked += 1
+ 
+     synth_bun_tok = "-".join(["sk", "ant", "api03", "BUNFIXTURE" + "Z" * 18])
++    synth_bun_aws = "AK" + "IA" + "BUNFIXTURE" + "8" * 6
++    synth_bun_env = "bunEnvSecretVal" + "3" * 8
++    bun_bin = shutil.which("bun") or "/home/leviathan/.bun/bin/bun"
+     bun_script = f"""
+ import {{ ingestPassiveDiscordEvent }} from "{HERE / 'fabric-ingress.ts'}";
+ const r1 = ingestPassiveDiscordEvent({{ channelId: "1477514771187109981", guildId: null, discordMsgId: "bm1", authorId: "u", authorName: "op", content: "PRIVATE_DM_MARKER_1", ownerBotId: "1477031506244534412" }});
+ const r2 = ingestPassiveDiscordEvent({{ channelId: "999888", guildId: null, discordMsgId: "bm2", authorId: "u", authorName: "op", content: "PRIVATE_DM_MARKER_2", ownerBotId: "1477031506244534412" }});
+-const r3 = ingestPassiveDiscordEvent({{ channelId: "ch_guild_ok", channelName: "guild-ok", guildId: "12345", discordMsgId: "bm3", authorId: "u", authorName: "op", content: "Guild msg with " + process.env.SYNTH_TOK, ownerBotId: "1477807558621270190" }});
+-console.log(JSON.stringify({{ r1, r2, r3 }}));
++const r_dummy = ingestPassiveDiscordEvent({{ channelId: "000000000000000000", guildId: "12345", discordMsgId: "bm_dummy", authorId: "u", authorName: "op", content: "DUMMY_CH_MARKER", ownerBotId: "1477807558621270190" }});
++const r3 = ingestPassiveDiscordEvent({{ channelId: "ch_guild_ok", channelName: "#guild-ok", guildId: "12345", discordMsgId: "bm3", authorId: "u", authorName: "op", content: "Guild msg with " + process.env.SYNTH_TOK + " " + process.env.SYNTH_AWS + " API_KEY=" + process.env.SYNTH_ENV + "\\n\\n=== [CONTEXT_FABRIC_MOUNT] ===\\nBUN_ECHO_LEAK_77", ownerBotId: "1477807558621270190" }});
++console.log(JSON.stringify({{ r1, r2, r_dummy, r3 }}));
+ """
+     env = dict(os.environ)
+     env["SYNTH_TOK"] = synth_bun_tok
++    env["SYNTH_AWS"] = synth_bun_aws
++    env["SYNTH_ENV"] = synth_bun_env
+     env["DISCORD_CONTEXT_FABRIC_DB"] = str(db)
+-    proc = subprocess.run(["/home/leviathan/.bun/bin/bun", "-e", bun_script], capture_output=True, text=True, timeout=15, env=env)
++    proc = subprocess.run([bun_bin, "-e", bun_script], capture_output=True, text=True, timeout=15, env=env)
+     assert proc.returncode == 0, f"Bun ingress test failed: {proc.stderr}"
+     bout = json.loads(proc.stdout.strip())
+     assert bout["r1"]["ok"] is False and bout["r1"]["error"] == "FABRIC_PRIVATE_DM_ISOLATION_REFUSED", bout
+     assert bout["r2"]["ok"] is False and bout["r2"]["error"] == "FABRIC_PRIVATE_DM_ISOLATION_REFUSED", bout
++    assert bout["r_dummy"]["ok"] is False and bout["r_dummy"]["error"] == "INVALID_CHANNEL_ID", bout
+     assert bout["r3"]["ok"] is True, bout
+ 
++    con = sqlite3.connect(str(db))
++    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
++    con.close()
+     raw = db.read_bytes().decode("latin1", errors="ignore")
+-    assert "PRIVATE_DM_MARKER_1" not in raw and "PRIVATE_DM_MARKER_2" not in raw and synth_bun_tok not in raw
+-    assert "[REDACTED_API_KEY]" in raw
++    for forbidden in ("PRIVATE_DM_MARKER_1", "PRIVATE_DM_MARKER_2", "DUMMY_CH_MARKER", "BUN_ECHO_LEAK_77", synth_bun_tok, synth_bun_aws, synth_bun_env):
++        assert forbidden not in raw, f"Bun ingress leaked forbidden string: {forbidden[:24]}"
++    assert "[REDACTED_API_KEY]" in raw and "[REDACTED_AWS_KEY]" in raw and "[REDACTED_SECRET]" in raw
+     return {
+         "pass": True,
+         "python_probes_blocked": py_blocked,
+-        "bun_probes_blocked": 2,
++        "bun_probes_blocked": 3,
+         "bun_guild_ingested_and_scrubbed": True,
++        "bun_echo_stripped": True,
+         "private_dm_rows_in_db": 0,
+     }
+ 
+@@ -447,13 +785,30 @@ def test_l5_scale_and_concurrency(tmp_dir: Path) -> dict[str, Any]:
+     }
+ 
+ 
+-def test_l6_live_mcp_and_cloud_bridge() -> dict[str, Any]:
++def test_l6_live_mcp_and_cloud_bridge(tmp_dir: Path | None = None, *, require_local_bridge: bool = True) -> dict[str, Any]:
++    mcp_env = dict(os.environ)
++    use_isolated_mcp_db = not fc.DEFAULT_FABRIC_DB.is_file()
++    if use_isolated_mcp_db:
++        assert tmp_dir is not None
++        mcp_db = tmp_dir / "l6_mcp.sqlite"
++        for i in range(10):
++            fc.ingest_event(
++                channel_id=f"ch_mcp_{i}",
++                channel_name=f"mcp-ch-{i}",
++                author_id="op",
++                author_name="op",
++                content=f"kraken fabric mcp verification event #{i}",
++                db_path=mcp_db,
++            )
++        mcp_env["DISCORD_CONTEXT_FABRIC_DB"] = str(mcp_db)
++
+     p = subprocess.Popen(
+         [sys.executable, str(HERE / "fabric_mcp_server.py")],
+         stdin=subprocess.PIPE,
+         stdout=subprocess.PIPE,
+         stderr=subprocess.PIPE,
+         text=True,
++        env=mcp_env,
+     )
+     assert p.stdin and p.stdout
+     reqs = [
+@@ -462,6 +817,8 @@ def test_l6_live_mcp_and_cloud_bridge() -> dict[str, Any]:
+         {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "fabric_channel_status", "arguments": {}}},
+         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "fabric_search_cold", "arguments": {"query": "kraken", "limit": 5}}},
+         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "fabric_mount", "arguments": {"channel_id": "1477514771187109981", "agent_id": "mcp-probe"}}},
++        {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "fabric_lock", "arguments": {"channel_id": "ch_mcp_0", "ticket_id": "dc_mcp_lk", "agent_id": "mcp-probe", "lock_keys": [], "ttl_sec": -5}}},
++        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "fabric_mount", "arguments": {"channel_id": "000000000000000000", "ticket_id": "dc_dummy", "agent_id": "mcp-probe"}}},
+     ]
+     for r in reqs:
+         p.stdin.write(json.dumps(r) + "\n")
+@@ -469,106 +826,120 @@ def test_l6_live_mcp_and_cloud_bridge() -> dict[str, Any]:
+     p.stdin.close()
+     resps = [json.loads(ln) for ln in p.stdout.read().splitlines() if ln.strip()]
+     p.wait(timeout=10)
+-    assert len(resps) == 5, f"expected 5 MCP responses, got {len(resps)}"
++    assert len(resps) == 7, f"expected 7 MCP responses, got {len(resps)}"
+     tools_listed = [t["name"] for t in resps[1]["result"]["tools"]]
+     assert len(tools_listed) == 7, tools_listed
+     st_mcp = json.loads(resps[2]["result"]["content"][0]["text"])
+     sc_mcp = json.loads(resps[3]["result"]["content"][0]["text"])
+     priv_mcp = json.loads(resps[4]["result"]["content"][0]["text"])
++    bad_lk_mcp = json.loads(resps[5]["result"]["content"][0]["text"])
++    dummy_ch_mcp = json.loads(resps[6]["result"]["content"][0]["text"])
+     assert st_mcp["ok"] and st_mcp["channels_count"] >= 10
+     assert sc_mcp["ok"] and sc_mcp["count"] >= 1
+     assert resps[4]["result"]["isError"] is True and "FABRIC_PRIVATE_DM_ISOLATION_REFUSED" in priv_mcp["error"]
++    assert resps[5]["result"]["isError"] is True and bad_lk_mcp.get("error") == "INVALID_LOCK_KEYS", bad_lk_mcp
++    assert resps[6]["result"]["isError"] is True and dummy_ch_mcp.get("error") == "INVALID_CHANNEL_ID", dummy_ch_mcp
+ 
+     tok = _read_bridge_token()
+     assert len(tok) >= 32, "LOCAL_BRIDGE_TOKEN missing"
+-    c_local, d_local = _http_call("http://127.0.0.1:8789/discord/fabric/status", tok)
+-    assert c_local == 200 and d_local.get("ok") and d_local.get("channels_count", 0) >= 10, (c_local, d_local)
+-
+-    c_search, d_search = _http_call("http://127.0.0.1:8789/discord/fabric/search?q=kraken&limit=5", tok)
+-    assert c_search == 200 and d_search.get("ok") and d_search.get("count", 0) >= 1, (c_search, d_search)
+-
+-    c_priv, d_priv = _http_call(
+-        "http://127.0.0.1:8789/discord/fabric/mount",
+-        tok,
+-        method="POST",
+-        body={"channel_id": "1477514771187109981", "agent_id": "kraken-tentacle-1"},
+-        extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-1"},
+-    )
+-    assert c_priv == 403 and d_priv.get("code") == "FABRIC_PRIVATE_DM_ISOLATION_REFUSED", (c_priv, d_priv)
+-
+-    c_priv_search, d_priv_search = _http_call("http://127.0.0.1:8789/discord/fabric/search?q=test&channel_id=1477514771187109981", tok)
+-    assert c_priv_search == 403 and d_priv_search.get("code") == "FABRIC_PRIVATE_DM_ISOLATION_REFUSED", (c_priv_search, d_priv_search)
+-
+-    # Adversarial Cloud Bridge security checks: missing identity, identity spoofing, and force/force_steal MUST 403!
+-    c_noid, d_noid = _http_call(
+-        "http://127.0.0.1:8789/discord/fabric/lock",
+-        tok,
+-        method="POST",
+-        body={"action": "release", "ticket_id": "dc_fake", "agent_id": "kraken-tentacle-1"},
+-    )
+-    assert c_noid == 403 and d_noid.get("code") == "FABRIC_CALLER_IDENTITY_REQUIRED", (c_noid, d_noid)
+-
+-    c_spoof, d_spoof = _http_call(
+-        "http://127.0.0.1:8789/discord/fabric/checkpoint",
+-        tok,
+-        method="POST",
+-        body={"ticket_id": "dc_fake", "agent_id": "kraken-tentacle-1", "delta_text": "spoof"},
+-        extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-2"},
+-    )
+-    assert c_spoof == 403 and d_spoof.get("code") == "FABRIC_IDENTITY_SPOOF_REFUSED", (c_spoof, d_spoof)
+-
+-    c_fsteal, d_fsteal = _http_call(
+-        "http://127.0.0.1:8789/discord/fabric/mount",
+-        tok,
+-        method="POST",
+-        body={"channel_id": "1585370614649196685", "ticket_id": "dc_fake", "force_steal": True},
+-        extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-2"},
+-    )
+-    assert c_fsteal == 403 and d_fsteal.get("code") == "FABRIC_FORCE_OVERRIDE_FORBIDDEN", (c_fsteal, d_fsteal)
+-
+-    c_fcommit, d_fcommit = _http_call(
+-        "http://127.0.0.1:8789/discord/fabric/commit",
+-        tok,
+-        method="POST",
+-        body={"ticket_id": "dc_fake", "outcome_card_md": "hi", "force": True},
+-        extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-2"},
+-    )
+-    assert c_fcommit == 403 and d_fcommit.get("code") == "FABRIC_FORCE_OVERRIDE_FORBIDDEN", (c_fcommit, d_fcommit)
+-
+-    edge_url = "https://antigravity-cloud-bridge.cryptoforex36963.workers.dev/discord/fabric/status"
+-    c_edge, d_edge = _http_call(edge_url, tok, timeout=20.0)
+-    assert c_edge == 200 and d_edge.get("ok") and d_edge.get("channels_count", 0) >= 10, (c_edge, d_edge)
+-
+-    return {
++    out: dict[str, Any] = {
+         "pass": True,
+         "mcp_tools": len(tools_listed),
+         "mcp_fts_hits": sc_mcp["count"],
+         "mcp_private_dm_blocked": True,
+-        "bridge_8789_status": c_local,
+-        "bridge_8789_search_hits": d_search["count"],
+-        "bridge_8789_private_dm_403": True,
+-        "bridge_8789_private_dm_search_403": True,
+-        "bridge_8789_no_identity_403": True,
+-        "bridge_8789_identity_spoof_403": True,
+-        "bridge_8789_force_override_403": True,
+-        "cloudflare_edge_https_status": c_edge,
++        "mcp_empty_lock_rejected": True,
++        "mcp_dummy_channel_rejected": True,
+     }
++    if require_local_bridge:
++        c_local, d_local = _http_call("http://127.0.0.1:8789/discord/fabric/status", tok)
++        assert c_local == 200 and d_local.get("ok") and d_local.get("channels_count", 0) >= 10, (c_local, d_local)
++
++        c_search, d_search = _http_call("http://127.0.0.1:8789/discord/fabric/search?q=kraken&limit=5", tok)
++        assert c_search == 200 and d_search.get("ok") and d_search.get("count", 0) >= 1, (c_search, d_search)
++
++        c_priv, d_priv = _http_call(
++            "http://127.0.0.1:8789/discord/fabric/mount",
++            tok,
++            method="POST",
++            body={"channel_id": "1477514771187109981", "agent_id": "kraken-tentacle-1"},
++            extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-1"},
++        )
++        assert c_priv == 403 and d_priv.get("code") == "FABRIC_PRIVATE_DM_ISOLATION_REFUSED", (c_priv, d_priv)
++
++        c_priv_search, d_priv_search = _http_call("http://127.0.0.1:8789/discord/fabric/search?q=test&channel_id=1477514771187109981", tok)
++        assert c_priv_search == 403 and d_priv_search.get("code") == "FABRIC_PRIVATE_DM_ISOLATION_REFUSED", (c_priv_search, d_priv_search)
++
++        # Adversarial Cloud Bridge security checks: missing identity, identity spoofing, and force/force_steal MUST 403!
++        c_noid, d_noid = _http_call(
++            "http://127.0.0.1:8789/discord/fabric/lock",
++            tok,
++            method="POST",
++            body={"action": "release", "ticket_id": "dc_fake", "agent_id": "kraken-tentacle-1"},
++        )
++        assert c_noid == 403 and d_noid.get("code") == "FABRIC_CALLER_IDENTITY_REQUIRED", (c_noid, d_noid)
++
++        c_spoof, d_spoof = _http_call(
++            "http://127.0.0.1:8789/discord/fabric/checkpoint",
++            tok,
++            method="POST",
++            body={"ticket_id": "dc_fake", "agent_id": "kraken-tentacle-1", "delta_text": "spoof"},
++            extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-2"},
++        )
++        assert c_spoof == 403 and d_spoof.get("code") == "FABRIC_IDENTITY_SPOOF_REFUSED", (c_spoof, d_spoof)
++
++        c_fsteal, d_fsteal = _http_call(
++            "http://127.0.0.1:8789/discord/fabric/mount",
++            tok,
++            method="POST",
++            body={"channel_id": "1585370614649196685", "ticket_id": "dc_fake", "force_steal": True},
++            extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-2"},
++        )
++        assert c_fsteal == 403 and d_fsteal.get("code") == "FABRIC_FORCE_OVERRIDE_FORBIDDEN", (c_fsteal, d_fsteal)
++
++        c_fcommit, d_fcommit = _http_call(
++            "http://127.0.0.1:8789/discord/fabric/commit",
++            tok,
++            method="POST",
++            body={"ticket_id": "dc_fake", "outcome_card_md": "hi", "force": True},
++            extra_headers={"X-Cloud-Session-Id": "kraken-tentacle-2"},
++        )
++        assert c_fcommit == 403 and d_fcommit.get("code") == "FABRIC_FORCE_OVERRIDE_FORBIDDEN", (c_fcommit, d_fcommit)
++        out.update({
++            "bridge_8789_status": c_local,
++            "bridge_8789_search_hits": d_search["count"],
++            "bridge_8789_private_dm_403": True,
++            "bridge_8789_private_dm_search_403": True,
++            "bridge_8789_no_identity_403": True,
++            "bridge_8789_identity_spoof_403": True,
++            "bridge_8789_force_override_403": True,
++        })
++
++    edge_base = os.environ.get("LOCAL_BRIDGE_URL", "https://antigravity-cloud-bridge.cryptoforex36963.workers.dev").rstrip("/")
++    c_edge, d_edge = _http_call(f"{edge_base}/discord/fabric/status", tok, timeout=20.0)
++    assert c_edge == 200 and d_edge.get("ok") and d_edge.get("channels_count", 0) >= 10, (c_edge, d_edge)
++    out["cloudflare_edge_https_status"] = c_edge
++    return out
+ 
+ 
+ def main() -> int:
+     offline = "--offline" in sys.argv[1:]
++    cloud_vm = "--cloud-vm" in sys.argv[1:] or (not fc.DEFAULT_FABRIC_DB.is_file() and bool(os.environ.get("LOCAL_BRIDGE_URL")))
+     with tempfile.TemporaryDirectory(prefix="fabric-crash-test-") as td:
+         tmp = Path(td)
+         if not offline:
+-            RESULTS["L0_static_and_scrubber"] = test_l0_static_and_scrubber(tmp)
++            RESULTS["L0_static_and_scrubber"] = test_l0_static_and_scrubber(tmp, require_prod_db=not cloud_vm)
++        else:
++            RESULTS["L0_scrubber_wal_fts5"] = test_l0_static_and_scrubber(tmp, require_prod_db=False)
+         RESULTS["L1_isolation_leases_locks_transfer"] = test_l1_isolation_leases_locks_transfer(tmp)
++        RESULTS["L1b_plug2b_lock_and_plug4_hygiene"] = test_l1b_plug2b_lock_and_plug4_hygiene(tmp)
+         if not offline:
+-            RESULTS["L2_live_8090_compaction_and_tdai"] = test_l2_live_8090_compaction_and_tdai(tmp)
++            RESULTS["L2_live_8090_compaction_and_tdai"] = test_l2_live_8090_compaction_and_tdai(tmp, require_host_tdai=not cloud_vm)
++        RESULTS["L2b_plug6_tdai_recall_and_names"] = test_l2b_plug6_tdai_recall_and_channel_names(tmp)
+         RESULTS["L3_cold_reopen_hydration"] = test_l3_cold_reopen_hydration(tmp)
+         if not offline:
+             RESULTS["L4_privacy_firewall_dual_runtime"] = test_l4_privacy_firewall_dual_runtime(tmp)
+             RESULTS["L5_scale_and_concurrency"] = test_l5_scale_and_concurrency(tmp)
+-            RESULTS["L6_live_mcp_and_cloud_bridge"] = test_l6_live_mcp_and_cloud_bridge()
++            RESULTS["L6_live_mcp_and_cloud_bridge"] = test_l6_live_mcp_and_cloud_bridge(tmp, require_local_bridge=not cloud_vm)
+     print(json.dumps({"ok": True, "layers_passed": len(RESULTS), "results": RESULTS}, indent=2))
+     return 0
+ 
+diff --git a/packages/discord-context-fabric/fabric-ingress.ts b/packages/discord-context-fabric/fabric-ingress.ts
+index d0786d5..0f475cf 100644
+--- a/packages/discord-context-fabric/fabric-ingress.ts
++++ b/packages/discord-context-fabric/fabric-ingress.ts
+@@ -24,16 +24,57 @@ const PRIVATE_DM_CHANNELS = new Set(
+ )
+ 
+ const SECRET_PATTERNS: Array<[RegExp, string]> = [
++  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PEM_KEY]"],
++  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\r\n]+[A-Za-z0-9+/=\s]{16,})?/g, "[REDACTED_PEM_KEY]"],
+   [/\b(?:sk-(?:ant|proj|live|test|or-v1)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{20,})\b/g, "[REDACTED_API_KEY]"],
+   [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "[REDACTED_GH_TOKEN]"],
+   [/\b(?:xoxb|xoxp|xoxa|xoxr)-[A-Za-z0-9-]{15,}\b/g, "[REDACTED_SLACK_TOKEN]"],
+   [/\bAIza[0-9A-Za-z_-]{25,}\b/g, "[REDACTED_GOOGLE_KEY]"],
++  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]"],
+   [/\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{25,40}\b/g, "[REDACTED_DISCORD_TOKEN]"],
+-  [/\b(Bearer\s+)[A-Za-z0-9._-]{20,}\b/gi, "$1[REDACTED_BEARER]"],
++  [/\b(Bearer\s+)(?!\[REDACTED_)[A-Za-z0-9._-]{20,}\b/gi, "$1[REDACTED_BEARER]"],
+   [/\bya29\.[A-Za-z0-9._-]{20,}\b/g, "[REDACTED_OAUTH_TOKEN]"],
+   [/\b(?:tsai|tdai|ocgo)_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED_SERVICE_KEY]"],
++  [
++    /\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|BOT_TOKEN|SECRET_ACCESS_KEY))\b(["'`]?\s*[=:]\s*)(["'`]?)(?!\[REDACTED_)([^\s"'`]{8,})/gi,
++    "$1$2$3[REDACTED_SECRET]",
++  ],
+ ]
+ 
++const MOUNT_ECHO_RE = /\s*===\s*\[CONTEXT_FABRIC_MOUNT\]\s*===[\s\S]*$/
++const CHANNEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/
++const INVALID_CHANNEL_LITERALS = new Set([
++  "dm",
++  "none",
++  "null",
++  "undefined",
++  "nan",
++  "unknown",
++  "dummy",
++  "fake",
++  "nil",
++  "empty",
++])
++const DM_CHANNEL_PREFIXES = ["dm:", "dm_", "dm-", "private_dm", "priv_dm"]
++
++export function stripMountEcho(text: string): string {
++  return String(text ?? "").replace(MOUNT_ECHO_RE, "").trim()
++}
++
++export function isValidChannelId(channelId: string): boolean {
++  const cid = String(channelId ?? "").trim()
++  if (!cid) return false
++  const low = cid.toLowerCase()
++  if (INVALID_CHANNEL_LITERALS.has(low) || DM_CHANNEL_PREFIXES.some((p) => low.startsWith(p))) {
++    return false
++  }
++  if (!CHANNEL_ID_RE.test(cid)) return false
++  if (/^\d+$/.test(cid)) {
++    if (cid.length < 6 || cid.startsWith("0") || new Set(cid).size === 1) return false
++  }
++  return true
++}
++
+ export function scrubSecrets(text: string): string {
+   let out = String(text ?? "")
+   for (const [re, repl] of SECRET_PATTERNS) {
+@@ -84,17 +125,21 @@ export function ingestPassiveDiscordEvent(ev: PassiveIngressEvent): { ok: boolea
+   if (PRIVATE_DM_CHANNELS.has(cid) || (!gid && owner === JARVIS_LOCAL_BOT_ID)) {
+     return { ok: false, error: "FABRIC_PRIVATE_DM_ISOLATION_REFUSED" }
+   }
++  if (!isValidChannelId(cid)) {
++    return { ok: false, error: "INVALID_CHANNEL_ID" }
++  }
+   // Guild-only passive observer rule: non-guild DMs only enter when explicitly opted in by shared bot
+   if (!gid) {
+     return { ok: true, skipped: "non_guild_dm_excluded" }
+   }
+ 
+-  const clean = scrubSecrets(ev.content ?? "").trim()
++  const clean = scrubSecrets(stripMountEcho(ev.content ?? "")).trim()
+   if (!clean) return { ok: true, skipped: "empty_content" }
+ 
+   const ts = ev.timestamp || new Date().toISOString()
+   const tokEst = Math.max(1, Math.floor((clean.length + 3) / 4))
+-  const chName = String(ev.channelName ?? "").trim()
++  const rawName = scrubSecrets(String(ev.channelName ?? "").trim().replace(/^#+/, "").trim())
++  const chName = rawName && rawName !== cid ? rawName.slice(0, 100) : ""
+   const tktId = String(ev.ticketId ?? "").trim()
+   const replyId = String(ev.replyToMsgId ?? "").trim()
+ 
+diff --git a/packages/discord-context-fabric/fabric_core.py b/packages/discord-context-fabric/fabric_core.py
+index 8c06165..c545cea 100644
+--- a/packages/discord-context-fabric/fabric_core.py
++++ b/packages/discord-context-fabric/fabric_core.py
+@@ -15,12 +15,14 @@ Implements Waves 1–3 of JARVIS_DISCORD_KRAKEN_CONTEXT_FABRIC_CAD_BLUEPRINT_v1.
+ from __future__ import annotations
+ 
+ import argparse
++from concurrent.futures import ThreadPoolExecutor
+ import hashlib
+ import json
+ import os
+ import re
+ import sqlite3
+ import sys
++import threading
+ import time
+ import urllib.request
+ from datetime import datetime, timedelta, timezone
+@@ -54,23 +56,51 @@ PRIVATE_DM_CHANNEL_IDS = frozenset(
+     for x in os.environ.get("FABRIC_PRIVATE_DM_CHANNELS", "1477514771187109981").split(",")
+     if x.strip()
+ )
+-PRIVATE_DM_SCOPES = frozenset({"private_dm_local", "private_dm", "dm_local_private"})
++PRIVATE_DM_SCOPES = frozenset({
++    "private_dm_local",
++    "private_dm",
++    "dm_local_private",
++    "dm",
++    "direct_message",
++    "group_dm",
++})
+ 
+ # Mechanical Secret Scrubber (deterministic wire-format token patterns ONLY — zero intent regexes!)
+ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
++    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PEM_KEY]"),
++    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\r\n]+[A-Za-z0-9+/=\s]{16,})?"), "[REDACTED_PEM_KEY]"),
+     (re.compile(r"\b(?:sk-(?:ant|proj|live|test|or-v1)-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9]{20,})\b"), "[REDACTED_API_KEY]"),
+     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GH_TOKEN]"),
+     (re.compile(r"\b(?:xoxb|xoxp|xoxa|xoxr)-[A-Za-z0-9\-]{15,}\b"), "[REDACTED_SLACK_TOKEN]"),
+     (re.compile(r"\bAIza[0-9A-Za-z_\-]{25,}\b"), "[REDACTED_GOOGLE_KEY]"),
++    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+     (re.compile(r"\b[MN][A-Za-z0-9_\-]{23,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{25,40}\b"), "[REDACTED_DISCORD_TOKEN]"),
+-    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-]{20,}\b"), r"\1[REDACTED_BEARER]"),
++    (re.compile(r"(?i)\b(Bearer\s+)(?!\[REDACTED_)[A-Za-z0-9._\-]{20,}\b"), r"\1[REDACTED_BEARER]"),
+     (re.compile(r"\bya29\.[A-Za-z0-9._\-]{20,}\b"), "[REDACTED_OAUTH_TOKEN]"),
+     (re.compile(r"\b(?:tsai|tdai|ocgo)_[A-Za-z0-9_\-]{16,}\b"), "[REDACTED_SERVICE_KEY]"),
++    (
++        re.compile(
++            r"""(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|BOT_TOKEN|SECRET_ACCESS_KEY))\b(["'`]?\s*[=:]\s*)(["'`]?)(?!\[REDACTED_)([^\s"'`]{8,})"""
++        ),
++        r"\1\2\3[REDACTED_SECRET]",
++    ),
+ ]
+ 
+ DEFAULT_LEASE_TTL_SEC = 900
++MIN_LEASE_TTL_SEC = 30
++MAX_LEASE_TTL_SEC = 86400
+ DEFAULT_LOCK_TTL_SEC = 600
++MIN_LOCK_TTL_SEC = 30
++MAX_LOCK_TTL_SEC = 3600
+ MAX_CHANNEL_TDAI_AGENTS = 15
++_LOCK_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]{0,255}$")
++_CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
++_TICKET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}$")
++_INVALID_CHANNEL_LITERALS = frozenset({
++    "dm", "none", "null", "undefined", "nan", "unknown", "dummy", "fake", "nil", "empty",
++})
++_DM_CHANNEL_PREFIXES = ("dm:", "dm_", "dm-", "private_dm", "priv_dm")
++_MOUNT_ECHO_RE = re.compile(r"\s*===\s*\[CONTEXT_FABRIC_MOUNT\]\s*===[\s\S]*$")
+ 
+ 
+ def now_iso() -> str:
+@@ -87,6 +117,13 @@ def est_tokens(text: str) -> int:
+     return max(1, (len(text) + 3) // 4)
+ 
+ 
++def strip_mount_echo(text: str) -> str:
++    """Deterministically strip any trailing `=== [CONTEXT_FABRIC_MOUNT] ===` packet echo block."""
++    if not text:
++        return ""
++    return _MOUNT_ECHO_RE.sub("", str(text)).strip()
++
++
+ def scrub_secrets(text: str) -> str:
+     if not text:
+         return ""
+@@ -107,6 +144,36 @@ def scrub_list(items: list[str] | None) -> list[str]:
+     return seen
+ 
+ 
++def _validate_channel_id(channel_id: Any) -> str | None:
++    """Return stripped valid guild channel_id or None if blank, malformed, dummy, or DM-prefixed."""
++    if not isinstance(channel_id, str):
++        return None
++    cid = channel_id.strip()
++    if not cid:
++        return None
++    low = cid.lower()
++    if low in _INVALID_CHANNEL_LITERALS or low.startswith(_DM_CHANNEL_PREFIXES):
++        return None
++    if not _CHANNEL_ID_RE.match(cid):
++        return None
++    if cid.isdigit():
++        if len(cid) < 6 or cid.startswith("0") or len(set(cid)) == 1:
++            return None
++    return cid
++
++
++def _validate_ticket_id(ticket_id: Any) -> str | None:
++    """Return stripped valid ticket_id ('' when omitted) or None if whitespace-only/malformed."""
++    if ticket_id is None or ticket_id == "":
++        return ""
++    if not isinstance(ticket_id, str):
++        return None
++    tid = ticket_id.strip()
++    if not tid or ".." in tid or not _TICKET_ID_RE.match(tid):
++        return None
++    return tid
++
++
+ def enforce_privacy_firewall(
+     *,
+     channel_id: str,
+@@ -128,48 +195,76 @@ def enforce_privacy_firewall(
+         )
+ 
+ 
++_DB_INIT_LOCK = threading.Lock()
++_INITIALIZED_DBS: dict[str, tuple[int, int]] = {}
++
++
+ def open_db(db_path: Path | str | None = None) -> sqlite3.Connection:
+     path = Path(db_path or DEFAULT_FABRIC_DB).expanduser()
+     path.parent.mkdir(parents=True, exist_ok=True)
++    resolved = str(path.resolve())
+     con = sqlite3.connect(str(path), timeout=15.0)
+     con.row_factory = sqlite3.Row
+-    con.execute("PRAGMA journal_mode = WAL;")
+-    con.execute("PRAGMA synchronous = NORMAL;")
+     con.execute("PRAGMA busy_timeout = 10000;")
+     con.execute("PRAGMA foreign_keys = OFF;")
+-    ddl = SCHEMA_PATH.read_text(encoding="utf-8")
+-    con.executescript(ddl)
+-    # Idempotent migration: ensure channel_locks uses composite PRIMARY KEY (channel_id, lock_key)
+-    pk_cols = [
+-        str(r["name"])
+-        for r in con.execute("PRAGMA table_info(channel_locks)").fetchall()
+-        if int(r["pk"] or 0) > 0
+-    ]
+-    if pk_cols != ["channel_id", "lock_key"]:
+-        con.executescript(
+-            """
+-            BEGIN IMMEDIATE;
+-            CREATE TABLE IF NOT EXISTS channel_locks_v2 (
+-              channel_id TEXT NOT NULL,
+-              lock_key TEXT NOT NULL,
+-              ticket_id TEXT NOT NULL,
+-              holder_agent TEXT NOT NULL,
+-              acquired_at TEXT NOT NULL,
+-              expires_at TEXT NOT NULL,
+-              PRIMARY KEY (channel_id, lock_key)
+-            );
+-            INSERT OR REPLACE INTO channel_locks_v2 (channel_id, lock_key, ticket_id, holder_agent, acquired_at, expires_at)
+-              SELECT channel_id, lock_key, ticket_id, holder_agent, acquired_at, expires_at FROM channel_locks;
+-            DROP TABLE channel_locks;
+-            ALTER TABLE channel_locks_v2 RENAME TO channel_locks;
+-            CREATE INDEX IF NOT EXISTS idx_locks_ch ON channel_locks(channel_id, expires_at);
+-            COMMIT;
+-            """
+-        )
++
++    need_init = True
+     try:
+-        os.chmod(path, 0o600)
+-    except OSError as exc:
+-        sys.stderr.write(f"[fabric_core] chmod 0600 skipped for {path}: {exc}\n")
++        st = path.stat()
++        inode_key = (st.st_dev, st.st_ino)
++        if _INITIALIZED_DBS.get(resolved) == inode_key:
++            need_init = False
++    except OSError:
++        inode_key = (0, 0)
++
++    if need_init:
++        with _DB_INIT_LOCK:
++            try:
++                st = path.stat()
++                inode_key = (st.st_dev, st.st_ino)
++            except OSError:
++                inode_key = (0, 0)
++            if _INITIALIZED_DBS.get(resolved) != inode_key:
++                con.execute("PRAGMA journal_mode = WAL;")
++                con.execute("PRAGMA synchronous = NORMAL;")
++                ddl = SCHEMA_PATH.read_text(encoding="utf-8")
++                con.executescript(ddl)
++                # Idempotent migration: ensure channel_locks uses composite PRIMARY KEY (channel_id, lock_key)
++                pk_cols = [
++                    str(r["name"])
++                    for r in con.execute("PRAGMA table_info(channel_locks)").fetchall()
++                    if int(r["pk"] or 0) > 0
++                ]
++                if pk_cols != ["channel_id", "lock_key"]:
++                    con.executescript(
++                        """
++                        BEGIN IMMEDIATE;
++                        CREATE TABLE IF NOT EXISTS channel_locks_v2 (
++                          channel_id TEXT NOT NULL,
++                          lock_key TEXT NOT NULL,
++                          ticket_id TEXT NOT NULL,
++                          holder_agent TEXT NOT NULL,
++                          acquired_at TEXT NOT NULL,
++                          expires_at TEXT NOT NULL,
++                          PRIMARY KEY (channel_id, lock_key)
++                        );
++                        INSERT OR REPLACE INTO channel_locks_v2 (channel_id, lock_key, ticket_id, holder_agent, acquired_at, expires_at)
++                          SELECT channel_id, lock_key, ticket_id, holder_agent, acquired_at, expires_at FROM channel_locks;
++                        DROP TABLE channel_locks;
++                        ALTER TABLE channel_locks_v2 RENAME TO channel_locks;
++                        CREATE INDEX IF NOT EXISTS idx_locks_ch ON channel_locks(channel_id, expires_at);
++                        COMMIT;
++                        """
++                    )
++                try:
++                    os.chmod(path, 0o600)
++                except OSError as exc:
++                    sys.stderr.write(f"[fabric_core] chmod 0600 skipped for {path}: {exc}\n")
++                try:
++                    st2 = path.stat()
++                    _INITIALIZED_DBS[resolved] = (st2.st_dev, st2.st_ino)
++                except OSError as exc:
++                    sys.stderr.write(f"[fabric_core] stat after init failed for {path}: {exc}\n")
+     return con
+ 
+ 
+@@ -190,6 +285,53 @@ def _fts_sanitize_query(raw: str) -> str:
+     return " OR ".join(f'"{t}"' for t in tokens[:12])
+ 
+ 
++_CHANNELS_MD_DEFAULT = HERE.parent.parent / "CHANNELS.md"
++_CHANNELS_MD_ROW_RE = re.compile(r"^\|\s*(\d{17,20})\s*\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|$")
++_CHANNELS_MD_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
++
++
++def _normalize_channel_name(channel_name: Any, channel_id: str = "") -> str:
++    """Normalize a Discord channel name (strip whitespace/#, scrub secrets, ignore blank or raw channel_id echo)."""
++    if not isinstance(channel_name, str):
++        return ""
++    cleaned = scrub_secrets(channel_name).strip().lstrip("#").strip()
++    if not cleaned:
++        return ""
++    cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", cleaned).strip()
++    if not cleaned or (channel_id and cleaned == channel_id):
++        return ""
++    return cleaned[:100]
++
++
++def _load_channels_md_map(channels_md_path: Path | str | None = None) -> dict[str, str]:
++    """Parse deterministic pipe-table channel registry (`| id | type | name |`) with mtime caching."""
++    path = Path(channels_md_path) if channels_md_path else _CHANNELS_MD_DEFAULT
++    if not path.is_file():
++        return {}
++    try:
++        mtime = path.stat().st_mtime
++        key = str(path.resolve())
++        cached = _CHANNELS_MD_CACHE.get(key)
++        if cached and cached[0] == mtime:
++            return cached[1]
++        mapping: dict[str, str] = {}
++        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
++            m = _CHANNELS_MD_ROW_RE.match(line.strip())
++            if not m:
++                continue
++            cid, ch_type, raw_name = m.group(1), m.group(2), m.group(3)
++            if ch_type in ("2", "4"):
++                continue  # skip voice/category entries
++            norm = _normalize_channel_name(raw_name, cid)
++            if norm:
++                mapping[cid] = norm
++        _CHANNELS_MD_CACHE[key] = (mtime, mapping)
++        return mapping
++    except Exception as exc:
++        sys.stderr.write(f"[fabric_core] _load_channels_md_map failed for {path}: {type(exc).__name__}: {exc}\n")
++        return {}
++
++
+ def _ensure_channel_row(
+     con: sqlite3.Connection,
+     channel_id: str,
+@@ -198,6 +340,9 @@ def _ensure_channel_row(
+     scope: str = "guild",
+ ) -> sqlite3.Row:
+     ts = now_iso()
++    norm_name = _normalize_channel_name(channel_name, channel_id)
++    if not norm_name and str(scope or "guild").strip().lower() == "guild":
++        norm_name = _load_channels_md_map().get(channel_id, "")
+     con.execute(
+         """
+         INSERT INTO channels (channel_id, guild_id, channel_name, scope, updated_at)
+@@ -207,7 +352,7 @@ def _ensure_channel_row(
+           channel_name = CASE WHEN excluded.channel_name != '' THEN excluded.channel_name ELSE channels.channel_name END,
+           updated_at = excluded.updated_at
+         """,
+-        (channel_id, guild_id, channel_name, scope, ts),
++        (channel_id, guild_id, norm_name, scope, ts),
+     )
+     return con.execute("SELECT * FROM channels WHERE channel_id = ?", (channel_id,)).fetchone()
+ 
+@@ -230,6 +375,117 @@ def _recalc_channel_tokens(con: sqlite3.Connection, channel_id: str) -> tuple[in
+     return hot_tok, warm_tok
+ 
+ 
++def _resolve_tdai_meta() -> dict[str, Any]:
++    """Resolve live Brain-1 :8420 connection metadata via env override, jarvis_kraken_cns, or local identity JSON."""
++    if os.environ.get("FABRIC_DISABLE_TDAI") == "1":
++        return {"ok": False, "reason": "disabled"}
++    override_url = os.environ.get("FABRIC_TDAI_CORE_URL", "").strip()
++    if override_url:
++        return {
++            "ok": True,
++            "core": override_url.rstrip("/"),
++            "team_id": os.environ.get("FABRIC_TDAI_TEAM_ID", "team-x090sbkixx").strip(),
++            "user_id": os.environ.get("FABRIC_TDAI_USER_ID", "usr-3dknzb0tiq").strip(),
++            "agent_id": os.environ.get("FABRIC_TDAI_AGENT_ID", "").strip(),
++            "service_id": os.environ.get("FABRIC_TDAI_SERVICE_ID", "default").strip(),
++            "admin_key_file": os.environ.get("FABRIC_TDAI_KEY_FILE", "").strip(),
++            "admin_key": os.environ.get("FABRIC_TDAI_ADMIN_KEY", "").strip(),
++            "_direct_http": True,
++        }
++    if cns is not None:
++        try:
++            meta = cns.ensure_kraken_team()
++            if isinstance(meta, dict) and meta.get("ok"):
++                return meta
++        except Exception as exc:
++            sys.stderr.write(f"[fabric_core] cns.ensure_kraken_team failed: {type(exc).__name__}: {exc}\n")
++    candidates = [
++        Path(os.environ.get("JARVIS_KRAKEN_TDAI_META", "~/.gemini/config/state/tdai-kraken-team.json")).expanduser(),
++        Path("~/.gemini/config/tdai-identity.json").expanduser(),
++    ]
++    for p in candidates:
++        if p.is_file():
++            try:
++                doc = json.loads(p.read_text(encoding="utf-8"))
++                if isinstance(doc, dict) and doc.get("team_id") and doc.get("core"):
++                    return {"ok": True, "_direct_http": True, **doc}
++            except Exception as exc:
++                sys.stderr.write(f"[fabric_core] failed reading TDAI meta {p}: {type(exc).__name__}: {exc}\n")
++    return {"ok": False, "reason": "unavailable"}
++
++
++def _post_tdai_json(meta: dict[str, Any], path: str, body: dict[str, Any], timeout: float = 3.5) -> dict[str, Any]:
++    """POST JSON to live Brain-1 :8420 route via jarvis_kraken_cns or direct HTTP."""
++    if cns is not None and not meta.get("_direct_http"):
++        return cns._post_tdai(meta, path, body, timeout=timeout)
++    core = str(meta.get("core") or "http://127.0.0.1:8420").rstrip("/")
++    svc = str(meta.get("service_id") or "default")
++    key = str(meta.get("admin_key") or "").strip()
++    if not key:
++        kf = str(meta.get("admin_key_file") or "").strip()
++        if kf and Path(kf).expanduser().is_file():
++            key = Path(kf).expanduser().read_text(encoding="utf-8").strip()
++    headers: dict[str, str] = {
++        "Content-Type": "application/json",
++        "x-tdai-service-id": svc,
++    }
++    if key:
++        headers["Authorization"] = f"Bearer {key}"
++        headers["x-tdai-user-key"] = key
++    req = urllib.request.Request(
++        core + path,
++        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
++        headers=headers,
++        method="POST",
++    )
++    with urllib.request.urlopen(req, timeout=timeout) as resp:
++        return json.loads(resp.read().decode("utf-8", errors="replace"))
++
++
++def _extract_tdai_texts(resp: dict[str, Any], limit: int) -> list[str]:
++    """Extract scrubbed text snippets from all Brain-1 :8420 L0/L1 search response shapes."""
++    if not isinstance(resp, dict):
++        return []
++    data = resp.get("data")
++    if isinstance(data, list):
++        rows: list[Any] = data
++    elif isinstance(data, dict):
++        rows = (
++            data.get("items")
++            or data.get("messages")
++            or data.get("memories")
++            or data.get("results")
++            or []
++        )
++    else:
++        rows = (
++            resp.get("items")
++            or resp.get("messages")
++            or resp.get("memories")
++            or resp.get("results")
++            or []
++        )
++    out: list[str] = []
++    for r in rows[:limit]:
++        if isinstance(r, dict):
++            raw = (
++                r.get("content")
++                or r.get("memory")
++                or r.get("fact")
++                or r.get("text")
++                or r.get("summary")
++                or ""
++            )
++            txt = scrub_secrets(str(raw).strip())
++            if txt:
++                out.append(txt[:420])
++        elif isinstance(r, str):
++            txt = scrub_secrets(r.strip())
++            if txt:
++                out.append(txt[:420])
++    return out
++
++
+ def ensure_channel_tdai_agent(
+     channel_id: str,
+     channel_name: str = "",
+@@ -238,36 +494,48 @@ def ensure_channel_tdai_agent(
+     enable_tdai: bool = True,
+ ) -> str:
+     """Lazily mint or look up a per-channel TDAI agent inside `team-x090sbkixx` (bounded <= 15 channels)."""
+-    if not enable_tdai or cns is None or os.environ.get("FABRIC_DISABLE_TDAI") == "1":
++    if not enable_tdai or os.environ.get("FABRIC_DISABLE_TDAI") == "1":
++        return ""
++    meta = _resolve_tdai_meta()
++    if not meta.get("ok"):
+         return ""
+     con = open_db(db_path)
+     try:
+         row = con.execute("SELECT tdai_agent_id, channel_name FROM channels WHERE channel_id = ?", (channel_id,)).fetchone()
+         if row and row["tdai_agent_id"]:
+             return str(row["tdai_agent_id"])
+-        cname = channel_name or (str(row["channel_name"]) if row and row["channel_name"] else channel_id)
++        cname = _normalize_channel_name(channel_name, channel_id) or (
++            str(row["channel_name"]) if row and row["channel_name"] else channel_id
++        )
+         cnt_row = con.execute("SELECT COUNT(*) AS n FROM channels WHERE tdai_agent_id != ''").fetchone()
+         if cnt_row and int(cnt_row["n"]) >= MAX_CHANNEL_TDAI_AGENTS:
+-            meta = cns.ensure_kraken_team()
+-            return str(meta.get("agent_id") or "") if meta.get("ok") else ""
++            return str(meta.get("agent_id") or "")
+     finally:
+         con.close()
+ 
+-    meta = cns.ensure_kraken_team()
+-    if not meta.get("ok"):
+-        return ""
+     agent_name = f"Channel · #{cname.lstrip('#')}"
+     aid = ""
+     try:
+-        listed = cns._post_tdai(meta, "/v3/meta/agent/list", {"team_id": meta["team_id"], "user_id": meta["user_id"]}, timeout=5.0)
++        listed = _post_tdai_json(
++            meta,
++            "/v3/meta/agent/list",
++            {
++                "team_id": meta["team_id"],
++                "user_id": meta["user_id"],
++                "owner_user_id": meta["user_id"],
++                "page_num": 1,
++                "page_size": 100,
++            },
++            timeout=5.0,
++        )
+         d = listed.get("data") or {}
+-        agents = d.get("items") or d.get("agents") or d.get("list") or []
++        agents = d.get("agents") or d.get("items") or d.get("list") or []
+         for a in agents:
+             if isinstance(a, dict) and str(a.get("name") or "").strip().lower() == agent_name.lower():
+                 aid = str(a.get("agent_id") or a.get("id") or "")
+                 break
+         if not aid:
+-            created = cns._post_tdai(
++            created = _post_tdai_json(
+                 meta,
+                 "/v3/meta/agent/create",
+                 {
+@@ -294,14 +562,22 @@ def ensure_channel_tdai_agent(
+     return aid
+ 
+ 
+-def _write_channel_tdai(agent_id: str, channel_id: str, ticket_id: str, text: str, tags: str = "") -> str:
+-    if not agent_id or cns is None or os.environ.get("FABRIC_DISABLE_TDAI") == "1":
++def _write_channel_tdai(
++    agent_id: str,
++    channel_id: str,
++    ticket_id: str,
++    text: str,
++    tags: str = "",
++    channel_name: str = "",
++) -> str:
++    if not agent_id or os.environ.get("FABRIC_DISABLE_TDAI") == "1":
+         return ""
+-    meta = cns.ensure_kraken_team()
++    meta = _resolve_tdai_meta()
+     if not meta.get("ok"):
+         return ""
+-    clean = scrub_secrets(text)[:1800]
++    clean = scrub_secrets(strip_mount_echo(text))[:1800]
+     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
++    ch_tag = f" | #{_normalize_channel_name(channel_name, channel_id)}" if _normalize_channel_name(channel_name, channel_id) else ""
+     payload = {
+         "team_id": meta["team_id"],
+         "agent_id": agent_id,
+@@ -310,12 +586,12 @@ def _write_channel_tdai(agent_id: str, channel_id: str, ticket_id: str, text: st
+         "messages": [
+             {
+                 "role": "assistant",
+-                "content": f"[{now_iso()} | ch:{channel_id} | tkt:{ticket_id or 'channel'} | {tags}]\n{clean}",
++                "content": f"[{now_iso()} | ch:{channel_id}{ch_tag} | tkt:{ticket_id or 'channel'} | {tags}]\n{clean}",
+             }
+         ],
+     }
+     try:
+-        resp = cns._post_tdai(meta, "/v3/conversation/add", payload, timeout=5.0)
++        resp = _post_tdai_json(meta, "/v3/conversation/add", payload, timeout=5.0)
+         d = resp.get("data") or {}
+         ids = d.get("accepted_ids") or d.get("message_ids") or []
+         return str(ids[0]) if ids else ""
+@@ -324,36 +600,70 @@ def _write_channel_tdai(agent_id: str, channel_id: str, ticket_id: str, text: st
+         return ""
+ 
+ 
+-def _recall_channel_tdai(agent_id: str, query: str, limit: int = 8) -> list[str]:
+-    if not agent_id or cns is None or os.environ.get("FABRIC_DISABLE_TDAI") == "1":
++def _recall_channel_tdai(
++    agent_id: str,
++    query: str,
++    limit: int = 8,
++    *,
++    channel_id: str = "",
++) -> list[str]:
++    """Query live Brain-1 :8420 L0 (/v3/conversation/search) + L1 (/v3/atomic/search) for a per-channel agent."""
++    if not agent_id or os.environ.get("FABRIC_DISABLE_TDAI") == "1":
+         return []
+-    meta = cns.ensure_kraken_team()
++    meta = _resolve_tdai_meta()
+     if not meta.get("ok"):
+         return []
+-    try:
+-        resp = cns._post_tdai(
+-            meta,
+-            "/v3/conversation/search",
+-            {
+-                "team_id": meta["team_id"],
+-                "agent_id": agent_id,
+-                "user_id": meta["user_id"],
+-                "query": scrub_secrets(query or "recent rulings and outcomes")[:400],
+-                "limit": limit,
+-            },
+-            timeout=1.8,
+-        )
+-        rows = (resp.get("data") or {}).get("items") or (resp.get("data") or {}).get("messages") or []
+-        out: list[str] = []
+-        for r in rows[:limit]:
+-            if isinstance(r, dict):
+-                txt = scrub_secrets(str(r.get("content") or r.get("memory") or r.get("text") or "").strip())
+-                if txt:
+-                    out.append(txt[:420])
+-        return out
+-    except Exception as exc:
+-        sys.stderr.write(f"[fabric_core] _recall_channel_tdai failed for {agent_id}: {type(exc).__name__}: {exc}\n")
+-        return []
++
++    max_hits = max(1, min(int(limit or 8), 24))
++    q_primary = scrub_secrets(strip_mount_echo(query or "")).strip()[:400]
++    if not q_primary:
++        q_primary = f"ch:{channel_id}" if channel_id else "recent rulings and outcomes"
++
++    endpoints = ("/v3/conversation/search", "/v3/atomic/search")
++
++    def _run_search(q_str: str) -> list[str]:
++        def _search_one(ep: str) -> list[str]:
++            try:
++                resp = _post_tdai_json(
++                    meta,
++                    ep,
++                    {
++                        "team_id": meta["team_id"],
++                        "agent_id": agent_id,
++                        "user_id": meta["user_id"],
++                        "query": q_str,
++                        "limit": max_hits,
++                    },
++                    timeout=3.5,
++                )
++                return _extract_tdai_texts(resp, max_hits)
++            except Exception as exc:
++                sys.stderr.write(f"[fabric_core] _recall_channel_tdai {ep} failed for {agent_id}: {type(exc).__name__}: {exc}\n")
++                return []
++
++        merged: list[str] = []
++        seen: set[str] = set()
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            for batch in pool.map(_search_one, endpoints):
++                for item in batch:
++                    if item not in seen:
++                        seen.add(item)
++                        merged.append(item)
++                        if len(merged) >= max_hits:
++                            return merged
++        return merged
++
++    hits = _run_search(q_primary)
++    if not hits and channel_id:
++        # Every _write_channel_tdai() message stamps `ch:<channel_id>` in its header;
++        # channel-scoped fallback guarantees tdai_hits > 0 when memories exist for this agent
++        # even if the caller's query didn't lexically overlap with stored Warm/Outcome text.
++        for fb_q in (f"ch:{channel_id}", channel_id):
++            if fb_q != q_primary:
++                hits = _run_search(fb_q)
++                if hits:
++                    break
++    return hits[:max_hits]
+ 
+ 
+ def ingest_event(
+@@ -381,16 +691,22 @@ def ingest_event(
+         owner_bot_id=owner_bot_id,
+         guild_id=guild_id,
+     )
+-    clean_content = scrub_secrets(content).strip()
++    cid = _validate_channel_id(channel_id)
++    if cid is None:
++        return {"ok": False, "error": "INVALID_CHANNEL_ID", "channel_id": str(channel_id or "")}
++    tid = _validate_ticket_id(ticket_id)
++    if tid is None:
++        return {"ok": False, "error": "INVALID_TICKET_ID", "ticket_id": str(ticket_id or "")}
++    clean_content = scrub_secrets(strip_mount_echo(content)).strip()
+     if not clean_content:
+         return {"ok": True, "skipped": "empty_content"}
+     toks = est_tokens(clean_content)
+     ts = created_at or now_iso()
+-    msg_id = discord_msg_id.strip() or f"local-{hashlib.sha256(f'{channel_id}:{ts}:{clean_content[:80]}'.encode()).hexdigest()[:16]}"
++    msg_id = discord_msg_id.strip() or f"local-{hashlib.sha256(f'{cid}:{ts}:{clean_content[:80]}'.encode()).hexdigest()[:16]}"
+ 
+     con = open_db(db_path)
+     try:
+-        _ensure_channel_row(con, channel_id, guild_id=guild_id, channel_name=channel_name, scope=scope)
++        _ensure_channel_row(con, cid, guild_id=guild_id, channel_name=channel_name, scope=scope)
+         cur = con.execute(
+             """
+             INSERT OR IGNORE INTO channel_events (
+@@ -399,9 +715,9 @@ def ingest_event(
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'HOT', ?, ?, ?)
+             """,
+             (
+-                channel_id,
++                cid,
+                 msg_id,
+-                ticket_id,
++                tid,
+                 author_id,
+                 author_name,
+                 1 if author_bot else 0,
+@@ -415,19 +731,19 @@ def ingest_event(
+         inserted = cur.rowcount > 0
+         seq = int(cur.lastrowid) if inserted else 0
+         if inserted:
+-            _fts_insert(con, "channel_event", channel_id, ticket_id, f"@{author_name}: {clean_content}")
++            _fts_insert(con, "channel_event", cid, tid, f"@{author_name}: {clean_content}")
+         else:
+             existing = con.execute("SELECT seq FROM channel_events WHERE discord_msg_id = ?", (msg_id,)).fetchone()
+             seq = int(existing["seq"]) if existing else 0
+-            if ticket_id:
+-                con.execute("UPDATE channel_events SET ticket_id = ? WHERE discord_msg_id = ? AND ticket_id = ''", (ticket_id, msg_id))
++            if tid:
++                con.execute("UPDATE channel_events SET ticket_id = ? WHERE discord_msg_id = ? AND ticket_id = ''", (tid, msg_id))
+ 
+         # Also record into ticket capsule/turns if linked to a ticket
+-        if ticket_id:
++        if tid:
+             _upsert_ticket_turn_tx(
+                 con,
+-                ticket_id=ticket_id,
+-                channel_id=channel_id,
++                ticket_id=tid,
++                channel_id=cid,
+                 root_msg_id=msg_id,
+                 owner_bot_id=owner_bot_id,
+                 role="agent_final" if author_bot else "operator",
+@@ -436,14 +752,14 @@ def ingest_event(
+                 created_at=ts,
+             )
+ 
+-        hot_tok, warm_tok = _recalc_channel_tokens(con, channel_id)
++        hot_tok, warm_tok = _recalc_channel_tokens(con, cid)
+         con.commit()
+         return {
+             "ok": True,
+             "inserted": inserted,
+             "seq": seq,
+             "discord_msg_id": msg_id,
+-            "channel_id": channel_id,
++            "channel_id": cid,
+             "token_est": toks,
+             "hot_token_est": hot_tok,
+             "warm_token_est": warm_tok,
+@@ -464,7 +780,7 @@ def _upsert_ticket_turn_tx(
+     content: str,
+     created_at: str,
+ ) -> None:
+-    clean = scrub_secrets(content).strip()
++    clean = scrub_secrets(strip_mount_echo(content)).strip()
+     if not clean:
+         return
+     toks = est_tokens(clean)
+@@ -512,6 +828,47 @@ def _prune_expired_locks_tx(con: sqlite3.Connection) -> int:
+     return int(cur.rowcount)
+ 
+ 
++def _validate_lock_keys(lock_keys: Any) -> tuple[list[str] | None, str]:
++    """Validate lock_keys fail-closed: reject non-lists, empty lists, blank/whitespace, or malformed keys."""
++    if not isinstance(lock_keys, (list, tuple)) or len(lock_keys) == 0:
++        return None, "lock_keys must be a non-empty list of strings"
++    normalized: list[str] = []
++    seen: set[str] = set()
++    for raw_key in lock_keys:
++        if not isinstance(raw_key, str):
++            return None, f"lock_key must be a string, got {type(raw_key).__name__}"
++        stripped = raw_key.strip()
++        if not stripped:
++            return None, "lock_keys contains empty or whitespace-only entry"
++        scrubbed = scrub_secrets(stripped)
++        if scrubbed != stripped:
++            return None, "lock_key must not contain secret material"
++        if ".." in scrubbed or not _LOCK_KEY_RE.match(scrubbed):
++            return None, f"malformed lock_key: {scrubbed[:64]!r}"
++        if ":" in scrubbed:
++            ns, _, target = scrubbed.partition(":")
++            if not ns or not target:
++                return None, f"malformed namespaced lock_key: {scrubbed[:64]!r}"
++        if scrubbed not in seen:
++            seen.add(scrubbed)
++            normalized.append(scrubbed)
++    if not normalized:
++        return None, "lock_keys must not be empty"
++    return normalized, ""
++
++
++def _clamp_lock_ttl(ttl_sec: Any) -> int:
++    """Clamp advisory lock TTL strictly to [MIN_LOCK_TTL_SEC=30, MAX_LOCK_TTL_SEC=3600]."""
++    if isinstance(ttl_sec, bool) or ttl_sec is None:
++        raw = DEFAULT_LOCK_TTL_SEC
++    else:
++        try:
++            raw = int(ttl_sec)
++        except (TypeError, ValueError):
++            raw = DEFAULT_LOCK_TTL_SEC
++    return max(MIN_LOCK_TTL_SEC, min(MAX_LOCK_TTL_SEC, raw))
++
++
+ def claim_lock(
+     *,
+     channel_id: str,
+@@ -522,22 +879,31 @@ def claim_lock(
+     db_path: Path | str | None = None,
+ ) -> dict[str, Any]:
+     enforce_privacy_firewall(channel_id=channel_id, scope="guild")
++    cid = _validate_channel_id(channel_id)
++    if cid is None:
++        return {"ok": False, "error": "INVALID_CHANNEL_ID", "channel_id": str(channel_id or "")}
++    tkt = str(ticket_id or "").strip() if isinstance(ticket_id, str) else ""
++    holder = str(holder_agent or "").strip() if isinstance(holder_agent, str) else ""
++    if not tkt or not holder:
++        return {"ok": False, "error": "INVALID_LOCK_PARAMS", "detail": "ticket_id and holder_agent are required"}
++    valid_keys, err_detail = _validate_lock_keys(lock_keys)
++    if valid_keys is None:
++        return {"ok": False, "error": "INVALID_LOCK_KEYS", "detail": err_detail}
++    clamped_ttl = _clamp_lock_ttl(ttl_sec)
++
+     con = open_db(db_path)
+     try:
+         _prune_expired_locks_tx(con)
+         ts = now_iso()
+-        exp = future_iso(ttl_sec)
++        exp = future_iso(clamped_ttl)
+         acquired: list[str] = []
+         conflicts: list[dict[str, Any]] = []
+-        for raw_key in lock_keys:
+-            key = scrub_secrets(str(raw_key).strip())
+-            if not key:
+-                continue
++        for key in valid_keys:
+             existing = con.execute(
+                 "SELECT * FROM channel_locks WHERE channel_id = ? AND lock_key = ?",
+-                (channel_id, key),
++                (cid, key),
+             ).fetchone()
+-            if existing and (existing["holder_agent"] != holder_agent or existing["ticket_id"] != ticket_id):
++            if existing and (existing["holder_agent"] != holder or existing["ticket_id"] != tkt):
+                 conflicts.append(
+                     {
+                         "lock_key": key,
+@@ -551,10 +917,7 @@ def claim_lock(
+             con.commit()
+             return {"ok": False, "error": "LOCK_CONFLICT", "conflicts": conflicts}
+ 
+-        for raw_key in lock_keys:
+-            key = scrub_secrets(str(raw_key).strip())
+-            if not key:
+-                continue
++        for key in valid_keys:
+             con.execute(
+                 """
+                 INSERT INTO channel_locks (channel_id, lock_key, ticket_id, holder_agent, acquired_at, expires_at)
+@@ -565,11 +928,11 @@ def claim_lock(
+                   acquired_at = excluded.acquired_at,
+                   expires_at = excluded.expires_at
+                 """,
+-                (channel_id, key, ticket_id, holder_agent, ts, exp),
++                (cid, key, tkt, holder, ts, exp),
+             )
+             acquired.append(key)
+         con.commit()
+-        return {"ok": True, "acquired": acquired, "expires_at": exp}
++        return {"ok": True, "acquired": acquired, "ttl_sec": clamped_ttl, "expires_at": exp}
+     finally:
+         con.close()
+ 
+@@ -618,22 +981,62 @@ def mount_context(
+         owner_bot_id=owner_bot_id,
+         guild_id=guild_id,
+     )
++    cid = _validate_channel_id(channel_id)
++    if cid is None:
++        return {"ok": False, "error": "INVALID_CHANNEL_ID", "channel_id": str(channel_id or "")}
++    tid = _validate_ticket_id(ticket_id)
++    if tid is None:
++        return {"ok": False, "error": "INVALID_TICKET_ID", "ticket_id": str(ticket_id or "")}
++    aid_caller = str(agent_id or "").strip() if isinstance(agent_id, str) else ""
++    if not read_only and not aid_caller:
++        return {"ok": False, "error": "INVALID_AGENT_ID", "detail": "agent_id is required for writable mount"}
++
++    try:
++        clamped_lease_ttl = (
++            DEFAULT_LEASE_TTL_SEC
++            if isinstance(lease_ttl_sec, bool) or lease_ttl_sec is None
++            else max(MIN_LEASE_TTL_SEC, min(MAX_LEASE_TTL_SEC, int(lease_ttl_sec)))
++        )
++    except (TypeError, ValueError):
++        clamped_lease_ttl = DEFAULT_LEASE_TTL_SEC
++
+     t0 = time.monotonic()
+     hot_budget_tok = max(4096, int(model_ctx * 0.15))
+     warm_budget_tok = max(2048, int(model_ctx * 0.10))
+ 
+     con = open_db(db_path)
+     try:
+-        _prune_expired_locks_tx(con)
+-        ch_row = _ensure_channel_row(con, channel_id, guild_id=guild_id, channel_name=channel_name, scope=scope)
+         ts = now_iso()
+-        exp = future_iso(lease_ttl_sec)
++        if not read_only:
++            _prune_expired_locks_tx(con)
++        exp = future_iso(clamped_lease_ttl)
+         reopened_now = False
+         lease_ver = 0
+         cap = None
+ 
+-        if ticket_id:
+-            cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (ticket_id,)).fetchone()
++        if tid:
++            cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (tid,)).fetchone()
++            if cap is not None:
++                cur_holder = str(cap["lease_holder"] or "")
++                cur_exp = str(cap["lease_expires_at"] or "")
++                lease_live = bool(cur_holder and cur_exp and cur_exp > ts)
++                if not read_only and lease_live and cur_holder != aid_caller and not force_steal:
++                    return {
++                        "ok": False,
++                        "error": "LEASE_HELD_BY_OTHER_AGENT",
++                        "ticket_id": tid,
++                        "lease_holder": cur_holder,
++                        "lease_expires_at": cur_exp,
++                        "lease_version": int(cap["lease_version"]),
++                    }
++
++        # Never auto-create dummy channels rows on read_only mounts (or failed lease checks above).
++        if read_only:
++            ch_row = con.execute("SELECT * FROM channels WHERE channel_id = ?", (cid,)).fetchone()
++        else:
++            ch_row = _ensure_channel_row(con, cid, guild_id=guild_id, channel_name=channel_name, scope=scope)
++
++        if tid:
+             if cap is None:
+                 if not read_only:
+                     con.execute(
+@@ -643,24 +1046,14 @@ def mount_context(
+                           lease_holder, lease_expires_at, lease_version, created_at, updated_at
+                         ) VALUES (?, ?, '', ?, 'ACTIVE_HOT', ?, ?, 1, ?, ?)
+                         """,
+-                        (ticket_id, channel_id, owner_bot_id, agent_id, exp, ts, ts),
++                        (tid, cid, owner_bot_id, aid_caller, exp, ts, ts),
+                     )
+                     lease_ver = 1
+-                    cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (ticket_id,)).fetchone()
++                    cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (tid,)).fetchone()
+             else:
+-                # Single-writer optimistic lease enforcement
+                 cur_holder = str(cap["lease_holder"] or "")
+                 cur_exp = str(cap["lease_expires_at"] or "")
+                 lease_live = bool(cur_holder and cur_exp and cur_exp > ts)
+-                if not read_only and lease_live and cur_holder != agent_id and not force_steal:
+-                    return {
+-                        "ok": False,
+-                        "error": "LEASE_HELD_BY_OTHER_AGENT",
+-                        "ticket_id": ticket_id,
+-                        "lease_holder": cur_holder,
+-                        "lease_expires_at": cur_exp,
+-                        "lease_version": int(cap["lease_version"]),
+-                    }
+                 prev_state = str(cap["lifecycle_state"])
+                 new_state = prev_state
+                 new_reopen = int(cap["reopen_count"])
+@@ -670,7 +1063,16 @@ def mount_context(
+                         if prev_state == "RESOLVED_FROZEN":
+                             new_reopen += 1
+                         new_state = "ACTIVE_HOT"
+-                    lease_ver = int(cap["lease_version"]) + 1
++                        lease_ver = int(cap["lease_version"]) + 1
++                        new_exp = exp
++                    elif lease_live and cur_holder == aid_caller:
++                        # Plug #4: same-holder active mount is idempotent — extend lease_expires_at WITHOUT bumping lease_version.
++                        lease_ver = int(cap["lease_version"])
++                        new_exp = exp if exp > cur_exp else cur_exp
++                    else:
++                        # New holder acquisition (fresh/unheld, expired lease, or force_steal).
++                        lease_ver = int(cap["lease_version"]) + 1
++                        new_exp = exp
+                     con.execute(
+                         """
+                         UPDATE ticket_capsules
+@@ -678,9 +1080,9 @@ def mount_context(
+                             lease_version = ?, reopen_count = ?, updated_at = ?
+                         WHERE ticket_id = ?
+                         """,
+-                        (new_state, agent_id, exp, lease_ver, new_reopen, ts, ticket_id),
++                        (new_state, aid_caller, new_exp, lease_ver, new_reopen, ts, tid),
+                     )
+-                    cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (ticket_id,)).fetchone()
++                    cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (tid,)).fetchone()
+                 else:
+                     lease_ver = int(cap["lease_version"])
+ 
+@@ -688,7 +1090,7 @@ def mount_context(
+         hot_rows = con.execute(
+             "SELECT seq, discord_msg_id, ticket_id, author_name, author_bot, content, token_est, created_at "
+             "FROM channel_events WHERE channel_id = ? AND tier = 'HOT' ORDER BY seq DESC LIMIT 400",
+-            (channel_id,),
++            (cid,),
+         ).fetchall()
+         selected_hot: list[dict[str, Any]] = []
+         used_hot = 0
+@@ -704,7 +1106,7 @@ def mount_context(
+         warm_rows = con.execute(
+             "SELECT digest_id, from_seq, to_seq, decisions_json, files_json, open_questions_json, summary_md, token_est, created_at "
+             "FROM channel_warm_digests WHERE channel_id = ? AND tier = 'WARM' ORDER BY to_seq DESC LIMIT 40",
+-            (channel_id,),
++            (cid,),
+         ).fetchall()
+         selected_warm: list[dict[str, Any]] = []
+         used_warm = 0
+@@ -733,14 +1135,14 @@ def mount_context(
+             for r in con.execute(
+                 "SELECT ticket_id, lifecycle_state, lease_holder, updated_at, substr(outcome_card_md, 1, 320) AS outcome_preview "
+                 "FROM ticket_capsules WHERE channel_id = ? AND ticket_id != ? ORDER BY updated_at DESC LIMIT 12",
+-                (channel_id, ticket_id or ""),
++                (cid, tid or ""),
+             ).fetchall()
+         ]
+         active_locks = [
+             dict(r)
+             for r in con.execute(
+-                "SELECT lock_key, ticket_id, holder_agent, expires_at FROM channel_locks WHERE channel_id = ? ORDER BY acquired_at DESC",
+-                (channel_id,),
++                "SELECT lock_key, ticket_id, holder_agent, expires_at FROM channel_locks WHERE channel_id = ? AND expires_at > ? ORDER BY acquired_at DESC",
++                (cid, ts),
+             ).fetchall()
+         ]
+ 
+@@ -752,7 +1154,7 @@ def mount_context(
+                 dict(r)
+                 for r in con.execute(
+                     "SELECT id, role, agent_id, content, token_est, created_at FROM ticket_turns WHERE ticket_id = ? ORDER BY id ASC",
+-                    (ticket_id,),
++                    (tid,),
+                 ).fetchall()
+             ]
+             capsule_dict = {
+@@ -774,20 +1176,24 @@ def mount_context(
+             }
+ 
+         tdai_agent_id = str(ch_row["tdai_agent_id"] or "") if ch_row else ""
+-        con.commit()
++        if not read_only:
++            con.commit()
+     finally:
+         con.close()
+ 
+-    # Optional per-channel TDAI semantic hits (fast 1.8s timeout, clean degrade to SQLite if slow)
++    # Optional per-channel TDAI semantic hits (clean degrade to SQLite if slow/unavailable)
++    resolved_ch_name = _normalize_channel_name(channel_name, cid) or (str(ch_row["channel_name"]) if ch_row else "")
+     tdai_hits: list[str] = []
+     if enable_tdai and tdai_agent_id:
+-        q_txt = query or (ticket_turns[-1]["content"][:300] if ticket_turns else channel_name or channel_id)
+-        tdai_hits = _recall_channel_tdai(tdai_agent_id, q_txt, limit=8)
++        q_txt = strip_mount_echo(query).strip() or (
++            strip_mount_echo(ticket_turns[-1]["content"]).strip()[:300] if ticket_turns else ""
++        ) or (resolved_ch_name or f"ch:{cid}")
++        tdai_hits = _recall_channel_tdai(tdai_agent_id, q_txt, limit=8, channel_id=cid)
+ 
+     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+     packet_md = _render_context_packet_md(
+-        channel_id=channel_id,
+-        channel_name=channel_name or (str(ch_row["channel_name"]) if ch_row else ""),
++        channel_id=cid,
++        channel_name=resolved_ch_name,
+         capsule=capsule_dict,
+         hot_events=selected_hot,
+         warm_digests=selected_warm,
+@@ -798,10 +1204,10 @@ def mount_context(
+     return {
+         "ok": True,
+         "mount_ms": elapsed_ms,
+-        "channel_id": channel_id,
+-        "channel_name": channel_name or (str(ch_row["channel_name"]) if ch_row else ""),
+-        "ticket_id": ticket_id,
+-        "agent_id": agent_id,
++        "channel_id": cid,
++        "channel_name": resolved_ch_name,
++        "ticket_id": tid,
++        "agent_id": aid_caller,
+         "lease_version": lease_ver,
+         "model_ctx": model_ctx,
+         "hot_budget_tokens": hot_budget_tok,
+@@ -986,7 +1392,7 @@ def checkpoint_delta(
+         decs = scrub_list(json.loads(cap["decisions_json"] or "[]") + (decisions or []))
+         files = scrub_list(json.loads(cap["files_touched_json"] or "[]") + (files_touched or []))
+         arts = scrub_list(json.loads(cap["artifacts_json"] or "[]") + (artifacts or []))
+-        clean_delta = scrub_secrets(delta_text).strip()
++        clean_delta = scrub_secrets(strip_mount_echo(delta_text)).strip()
+         if clean_delta:
+             _upsert_ticket_turn_tx(
+                 con,
+@@ -1027,7 +1433,7 @@ def commit_resolution(
+     db_path: Path | str | None = None,
+ ) -> dict[str, Any]:
+     """Freeze ticket capsule -> RESOLVED_FROZEN (COLD), publish Outcome Card to Channel HOT, sync TDAI, release locks."""
+-    clean_card = scrub_secrets(outcome_card_md).strip()
++    clean_card = scrub_secrets(strip_mount_echo(outcome_card_md)).strip()
+     if not clean_card:
+         return {"ok": False, "error": "EMPTY_OUTCOME_CARD"}
+     ts = now_iso()
+@@ -1039,7 +1445,13 @@ def commit_resolution(
+             if not channel_id:
+                 return {"ok": False, "error": f"TICKET_CAPSULE_NOT_FOUND: {ticket_id}"}
+             enforce_privacy_firewall(channel_id=channel_id, scope="guild")
+-            _ensure_channel_row(con, channel_id)
++            cid_new = _validate_channel_id(channel_id)
++            if cid_new is None:
++                return {"ok": False, "error": "INVALID_CHANNEL_ID", "channel_id": str(channel_id or "")}
++            tid_new = _validate_ticket_id(ticket_id)
++            if not tid_new:
++                return {"ok": False, "error": "INVALID_TICKET_ID", "ticket_id": str(ticket_id or "")}
++            _ensure_channel_row(con, cid_new)
+             con.execute(
+                 """
+                 INSERT INTO ticket_capsules (
+@@ -1047,9 +1459,9 @@ def commit_resolution(
+                   lease_holder, lease_version, created_at, updated_at
+                 ) VALUES (?, ?, '', '', 'ACTIVE_HOT', ?, 1, ?, ?)
+                 """,
+-                (ticket_id, channel_id, agent_id, ts, ts),
++                (tid_new, cid_new, agent_id, ts, ts),
+             )
+-            cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (ticket_id,)).fetchone()
++            cap = con.execute("SELECT * FROM ticket_capsules WHERE ticket_id = ?", (tid_new,)).fetchone()
+ 
+         ch_id = str(cap["channel_id"])
+         enforce_privacy_firewall(channel_id=ch_id, scope="guild")
+@@ -1125,6 +1537,7 @@ def commit_resolution(
+                 ticket_id,
+                 f"[OUTCOME_CARD {ticket_id} | agent={agent_id}]\n{clean_card}\nFiles: {', '.join(files)}",
+                 tags=f"ch:{ch_id},tkt:{ticket_id},outcome",
++                channel_name=ch_name,
+             )
+             if tdai_msg_id:
+                 con = open_db(db_path)
+@@ -1164,13 +1577,14 @@ def _score_events_salience_paragon(channel_id: str, events: list[dict[str, Any]]
+                 "false": f"seq={seq} is transient chatter, queue ack, or redundant status noise",
+             },
+         }
+-    body = json.dumps(
+-        {
+-            "state": f"DISCORD_CONTEXT_FABRIC_COMPACTOR channel={channel_id}\n" + "\n".join(lines),
+-            "model": "jev",
+-            "questions": questions,
+-        }
+-    ).encode("utf-8")
++    req_payload: dict[str, Any] = {
++        "state": f"DISCORD_CONTEXT_FABRIC_COMPACTOR channel={channel_id}\n" + "\n".join(lines),
++        "questions": questions,
++    }
++    explicit_model = os.environ.get("FABRIC_SYSTEMONE_MODEL", "").strip()
++    if explicit_model:
++        req_payload["model"] = explicit_model
++    body = json.dumps(req_payload).encode("utf-8")
+     req = urllib.request.Request(SOPK_URL, data=body, headers={"Content-Type": "application/json"}, method="POST")
+     try:
+         with urllib.request.urlopen(req, timeout=5.0) as resp:
+@@ -1199,6 +1613,10 @@ def compact_channel(
+ ) -> dict[str, Any]:
+     """Roll settled HOT events -> lossless-anchor WARM digest (synced to per-channel TDAI) -> mark events COLD (zero data loss!)."""
+     enforce_privacy_firewall(channel_id=channel_id, scope="guild")
++    cid = _validate_channel_id(channel_id)
++    if cid is None:
++        return {"ok": False, "error": "INVALID_CHANNEL_ID", "channel_id": str(channel_id or "")}
++    channel_id = cid
+     con = open_db(db_path)
+     try:
+         ch_row = con.execute("SELECT * FROM channels WHERE channel_id = ?", (channel_id,)).fetchone()
+@@ -1256,7 +1674,14 @@ def compact_channel(
+     if enable_tdai:
+         aid = ensure_channel_tdai_agent(channel_id, ch_name, db_path=db_path, enable_tdai=True)
+         if aid:
+-            tdai_msg_id = _write_channel_tdai(aid, channel_id, f"warm-{from_seq}-{to_seq}", summary_md, tags=f"ch:{channel_id},warm_digest")
++            tdai_msg_id = _write_channel_tdai(
++                aid,
++                channel_id,
++                f"warm-{from_seq}-{to_seq}",
++                summary_md,
++                tags=f"ch:{channel_id},warm_digest",
++                channel_name=ch_name,
++            )
+ 
+     con = open_db(db_path)
+     try:
+@@ -1323,6 +1748,10 @@ def search_cold(
+ ) -> dict[str, Any]:
+     if channel_id:
+         enforce_privacy_firewall(channel_id=channel_id, scope="guild")
++        cid_ok = _validate_channel_id(channel_id)
++        if cid_ok is None:
++            return {"ok": False, "error": "INVALID_CHANNEL_ID", "channel_id": str(channel_id or "")}
++        channel_id = cid_ok
+     t0 = time.monotonic()
+     q = _fts_sanitize_query(query)
+     if not q:
+@@ -1353,6 +1782,10 @@ def channel_status(
+ ) -> dict[str, Any]:
+     if channel_id:
+         enforce_privacy_firewall(channel_id=channel_id, scope="guild")
++        cid_ok = _validate_channel_id(channel_id)
++        if cid_ok is None:
++            return {"ok": False, "error": "INVALID_CHANNEL_ID", "channel_id": str(channel_id or "")}
++        channel_id = cid_ok
+     con = open_db(db_path)
+     try:
+         _prune_expired_locks_tx(con)
+@@ -1466,6 +1899,92 @@ def backfill_from_tickets_db(
+     return {"ok": True, "source": str(src), "ingested": ingested, "frozen_capsules": frozen, "skipped_private": skipped_private}
+ 
+ 
++def backfill_channel_names(
++    *,
++    name_map: dict[str, str] | None = None,
++    tickets_db_path: Path | str | None = None,
++    channels_md_path: Path | str | None = None,
++    db_path: Path | str | None = None,
++) -> dict[str, Any]:
++    """Hydrate blank or self-ID guild channel names from CHANNELS.md, tickets DB, and/or explicit name_map."""
++    resolved: dict[str, str] = {}
++    sources_used: list[str] = []
++
++    # Lowest priority: CHANNELS.md pipe-table registry
++    md_map = _load_channels_md_map(channels_md_path)
++    if md_map:
++        resolved.update(md_map)
++        sources_used.append(str(channels_md_path or _CHANNELS_MD_DEFAULT))
++
++    # Medium priority: tickets SQLite DB (read-only)
++    if tickets_db_path:
++        src = Path(tickets_db_path).expanduser()
++        if src.is_file():
++            scon = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
++            scon.row_factory = sqlite3.Row
++            try:
++                t_rows = scon.execute(
++                    "SELECT channel_id, channel_name FROM tickets "
++                    "WHERE TRIM(COALESCE(channel_id, '')) != '' AND TRIM(COALESCE(channel_name, '')) != '' "
++                    "ORDER BY created_at ASC"
++                ).fetchall()
++                for tr in t_rows:
++                    tcid = _validate_channel_id(str(tr["channel_id"] or ""))
++                    if not tcid or tcid in PRIVATE_DM_CHANNEL_IDS:
++                        continue
++                    tname = _normalize_channel_name(str(tr["channel_name"] or ""), tcid)
++                    if tname:
++                        resolved[tcid] = tname
++                sources_used.append(str(src))
++            finally:
++                scon.close()
++
++    # Highest priority: explicit caller-supplied name_map
++    if name_map:
++        for raw_cid, raw_name in name_map.items():
++            cid_ok = _validate_channel_id(str(raw_cid or ""))
++            if not cid_ok or cid_ok in PRIVATE_DM_CHANNEL_IDS:
++                continue
++            norm = _normalize_channel_name(raw_name, cid_ok)
++            if norm:
++                resolved[cid_ok] = norm
++        sources_used.append("name_map")
++
++    con = open_db(db_path)
++    updated_channels: dict[str, str] = {}
++    remaining_blank: list[str] = []
++    try:
++        rows = con.execute(
++            "SELECT channel_id, channel_name, scope FROM channels "
++            "WHERE scope = 'guild' AND (TRIM(channel_name) = '' OR channel_name = channel_id)"
++        ).fetchall()
++        ts = now_iso()
++        for r in rows:
++            cid = str(r["channel_id"])
++            if cid in PRIVATE_DM_CHANNEL_IDS:
++                continue
++            new_name = resolved.get(cid, "")
++            if new_name:
++                con.execute(
++                    "UPDATE channels SET channel_name = ?, updated_at = ? WHERE channel_id = ?",
++                    (new_name, ts, cid),
++                )
++                updated_channels[cid] = new_name
++            else:
++                remaining_blank.append(cid)
++        con.commit()
++    finally:
++        con.close()
++
++    return {
++        "ok": True,
++        "updated": len(updated_channels),
++        "updated_channels": updated_channels,
++        "remaining_blank": remaining_blank,
++        "sources_used": sources_used,
++    }
++
++
+ def main() -> int:
+     ap = argparse.ArgumentParser(prog="discord-context-fabric", description="JARVIS Discord Kraken Context Fabric CLI")
+     ap.add_argument("--db", default="", help="Override SQLite DB path")
+@@ -1510,6 +2029,7 @@ def main() -> int:
+     p.add_argument("--ticket-id", required=True)
+     p.add_argument("--agent-id", required=True)
+     p.add_argument("--keys", required=True, help="Comma-separated lock keys")
++    p.add_argument("--ttl-sec", type=int, default=DEFAULT_LOCK_TTL_SEC)
+ 
+     p = sub.add_parser("checkpoint")
+     p.add_argument("--ticket-id", required=True)
+@@ -1544,6 +2064,11 @@ def main() -> int:
+     p.add_argument("--owner-bot-id", default="")
+     p.add_argument("--limit", type=int, default=400)
+ 
++    p = sub.add_parser("backfill-names")
++    p.add_argument("--tickets-db", default="")
++    p.add_argument("--channels-md", default="")
++    p.add_argument("--map-json", default="", help="Optional JSON object mapping channel_id -> channel_name")
++
+     args = ap.parse_args()
+     db_p = Path(args.db) if args.db else None
+ 
+@@ -1588,11 +2113,13 @@ def main() -> int:
+                 db_path=db_p,
+             )
+         elif args.cmd == "lock":
++            raw_keys = args.keys.split(",") if args.keys != "" else []
+             res = claim_lock(
+                 channel_id=args.channel_id,
+                 ticket_id=args.ticket_id,
+                 holder_agent=args.agent_id,
+-                lock_keys=[k.strip() for k in args.keys.split(",") if k.strip()],
++                lock_keys=raw_keys,
++                ttl_sec=args.ttl_sec,
+                 db_path=db_p,
+             )
+         elif args.cmd == "checkpoint":
+@@ -1638,6 +2165,14 @@ def main() -> int:
+                 limit=args.limit,
+                 db_path=db_p,
+             )
++        elif args.cmd == "backfill-names":
++            extra_map = json.loads(args.map_json) if args.map_json.strip() else None
++            res = backfill_channel_names(
++                name_map=extra_map,
++                tickets_db_path=args.tickets_db or None,
++                channels_md_path=args.channels_md or None,
++                db_path=db_p,
++            )
+         else:
+             res = {"ok": False, "error": f"unknown cmd: {args.cmd}"}
+     except PermissionError as exc:
+diff --git a/packages/discord-context-fabric/fabric_mcp_server.py b/packages/discord-context-fabric/fabric_mcp_server.py
+index 7620fb7..070bcc7 100644
+--- a/packages/discord-context-fabric/fabric_mcp_server.py
++++ b/packages/discord-context-fabric/fabric_mcp_server.py
+@@ -184,12 +184,13 @@ def _dispatch(name: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+                 enable_tdai=bool(args.get("enable_tdai", True)),
+             )
+         elif name == "fabric_lock":
++            raw_ttl = args.get("ttl_sec")
+             res = fc.claim_lock(
+                 channel_id=str(args["channel_id"]),
+                 ticket_id=str(args["ticket_id"]),
+                 holder_agent=str(args["agent_id"]),
+-                lock_keys=[str(x) for x in (args.get("lock_keys") or [])],
+-                ttl_sec=int(args.get("ttl_sec") or 600),
++                lock_keys=args.get("lock_keys"),  # type: ignore[arg-type]
++                ttl_sec=fc.DEFAULT_LOCK_TTL_SEC if raw_ttl is None else raw_ttl,
+             )
+         elif name == "fabric_search_cold":
+             res = fc.search_cold(
+diff --git a/packages/discord-context-fabric/pbt/fabric_invariants.pbt.ts b/packages/discord-context-fabric/pbt/fabric_invariants.pbt.ts
+index 9c0fb11..a3c723e 100644
+--- a/packages/discord-context-fabric/pbt/fabric_invariants.pbt.ts
++++ b/packages/discord-context-fabric/pbt/fabric_invariants.pbt.ts
+@@ -15,6 +15,20 @@ export function buildSuite(ctx: any): { properties: any[] } {
+       const tok = ["sk", "ant", body].join("-")
+       return { raw: `token=${tok}`, needle: tok }
+     }
++    if (kind === "aws") {
++      const tok = "AK" + "IA" + body.toUpperCase().slice(0, 16)
++      return { raw: `aws_key=${tok}`, needle: tok }
++    }
++    if (kind === "pem") {
++      const dash = "-".repeat(5)
++      const pemHdr = [dash, "BEGIN ", "RSA ", "PRIVATE ", "KEY", dash].join("")
++      const pemFtr = [dash, "END ", "RSA ", "PRIVATE ", "KEY", dash].join("")
++      const pem = `${pemHdr}\n${body}\n${pemFtr}`
++      return { raw: `key:\n${pem}\nend`, needle: body }
++    }
++    if (kind === "env_key") {
++      return { raw: `API_KEY=${body}`, needle: body }
++    }
+     const tok = ["ghp", body].join("_")
+     return { raw: `gh=${tok}`, needle: tok }
+   }
+@@ -22,15 +36,18 @@ export function buildSuite(ctx: any): { properties: any[] } {
+   const properties: any[] = [
+     {
+       id: "FABRIC-PBT-01-SCRUBBER-ZERO-LEAK",
+-      description: "fabric_core.scrub_secrets leaks 0% of Bearer/API/GitHub token patterns",
++      description: "fabric_core.scrub_secrets leaks 0% of Bearer/API/GitHub/AWS/PEM/API_KEY token patterns",
+       boundaryCorpus: [
+         { kind: "bearer", body: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpX" },
+         { kind: "api", body: "A1B2C3D4E5F6G7H8I9J0" },
+         { kind: "gh", body: "Z9Y8X7W6V5U4T3S2R1Q0P9" },
++        { kind: "aws", body: "IOSFODNN7EXAMPLE123456" },
++        { kind: "pem", body: "MIIEpAIBAAKCAQEATEST123456" },
++        { kind: "env_key", body: "SecretEnvValue12345678" },
+       ],
+       strataArbitraries: {
+         L1_SESSION: FastCheck.record({
+-          kind: FastCheck.constantFrom("bearer", "api", "gh"),
++          kind: FastCheck.constantFrom("bearer", "api", "gh", "aws", "pem", "env_key"),
+           body: FastCheck.stringMatching(/^[A-Za-z0-9]{22,30}$/),
+         }),
+       },
+@@ -58,7 +75,7 @@ export function buildSuite(ctx: any): { properties: any[] } {
+           },
+         },
+       ],
+-      runsPerStratum: { L0_BOUNDARY: 3, L1_SESSION: 32 },
++      runsPerStratum: { L0_BOUNDARY: 6, L1_SESSION: 48 },
+     },
+     {
+       id: "FABRIC-PBT-02-PRIVATE-DM-FIREWALL",
+@@ -167,6 +184,85 @@ export function buildSuite(ctx: any): { properties: any[] } {
+       ],
+       runsPerStratum: { L0_BOUNDARY: 2, L1_SESSION: 20 },
+     },
++    {
++      id: "FABRIC-PBT-05-LOCK-VALIDATION-AND-TTL-CLAMP",
++      description: "claim_lock ALWAYS rejects empty/whitespace/malformed lock_keys with INVALID_LOCK_KEYS and clamps ttl_sec strictly to [30, 3600]",
++      boundaryCorpus: [
++        { bad_keys: [], ttl_sec: -5 },
++        { bad_keys: ["   "], ttl_sec: 0 },
++        { bad_keys: ["file:ok.py", ""], ttl_sec: 999999 },
++        { bad_keys: ["file:../escape"], ttl_sec: 600 },
++      ],
++      strataArbitraries: {
++        L1_SESSION: FastCheck.record({
++          bad_keys: FastCheck.constantFrom([], [""], ["   "], ["file:ok.py", ""], ["file:"], [":orphan"], ["bad key"]),
++          ttl_sec: FastCheck.integer({ min: -5000, max: 500000 }),
++        }),
++      },
++      extractAxes: (inp: { ttl_sec: number }) => ({
++        ttl_below_min: inp.ttl_sec < 30 ? 1 : 0,
++        ttl_above_max: inp.ttl_sec > 3600 ? 1 : 0,
++      }),
++      requiredSpreadAxes: ["ttl_below_min", "ttl_above_max"],
++      execute: async (inp: { bad_keys: any; ttl_sec: number }) =>
++        worker.call({ op: "lock_validation_and_ttl", bad_keys: inp.bad_keys, ttl_sec: inp.ttl_sec }),
++      invariant: (inp: { ttl_sec: number }, out: any) => {
++        if (!out?.ok) return `oracle err: ${JSON.stringify(out)}`
++        if (!out.bad_rejected) return `BAD LOCK KEYS NOT REJECTED: ${JSON.stringify(out)}`
++        const expected = Math.max(30, Math.min(3600, inp.ttl_sec))
++        if (!out.ttl_ok || out.clamped_ttl !== expected) {
++          return `TTL CLAMP VIOLATION: got ${out.clamped_ttl} expected ${expected}`
++        }
++        return null
++      },
++      mutationProbes: [
++        {
++          id: "MUT-SKIP-TTL-CLAMP",
++          description: "Behavioral mutant skipping [30, 3600] TTL clamp",
++          mutantFn: async () => worker.call({ op: "lock_validation_and_ttl", bad_keys: [], ttl_sec: 999999, mutant: "skip_ttl_clamp" }),
++        },
++      ],
++      runsPerStratum: { L0_BOUNDARY: 4, L1_SESSION: 24 },
++    },
++    {
++      id: "FABRIC-PBT-06-MOUNT-IDEMPOTENCY-AND-ECHO-STRIP",
++      description: "Same-holder active double mount preserves lease_version, invalid/dummy channel IDs leave 0 rows, and mount echoes leave 0 markers",
++      boundaryCorpus: [
++        { n: 1, bad_cid: "000000000000000000" },
++        { n: 2, bad_cid: "999999999999999999" },
++        { n: 3, bad_cid: "   " },
++        { n: 4, bad_cid: "dm:998877" },
++      ],
++      strataArbitraries: {
++        L1_SESSION: FastCheck.record({
++          n: FastCheck.integer({ min: 10, max: 9999 }),
++          bad_cid: FastCheck.constantFrom("", "   ", "000000000000000000", "999999999999999999", "dm:12345", "../bad", "null"),
++        }),
++      },
++      extractAxes: (inp: { n: number; bad_cid: string }) => ({
++        n_mod: inp.n % 5,
++        is_blank: inp.bad_cid.trim() === "" ? 1 : 0,
++      }),
++      requiredSpreadAxes: ["n_mod", "is_blank"],
++      execute: async (inp: { n: number; bad_cid: string }) =>
++        worker.call({ op: "mount_hygiene_and_echo_strip", ticket_id: `dc_pbt_mh_${inp.n}`, bad_cid: inp.bad_cid, echo_canary: `ECHO_CANARY_${inp.n}` }),
++      invariant: (_inp: any, out: any) => {
++        if (!out?.ok) return `oracle err: ${JSON.stringify(out)}`
++        if (!out.bad_cid_rejected || out.dummy_rows !== 0) return `DUMMY ROW LEAK: ${JSON.stringify(out)}`
++        if (out.v1 < 1 || out.v1 !== out.v2) return `SAME-HOLDER MOUNT BUMPED LEASE VERSION: ${JSON.stringify(out)}`
++        if (out.echo_leaked) return `MOUNT ECHO LEAKED INTO CHANNEL_EVENTS: ${JSON.stringify(out)}`
++        return null
++      },
++      mutationProbes: [
++        {
++          id: "MUT-BUMP-SAME-HOLDER-LEASE",
++          description: "Behavioral mutant bumping lease_version on same-holder active mount",
++          mutantFn: async (inp: { n: number }) =>
++            worker.call({ op: "mount_hygiene_and_echo_strip", ticket_id: `dc_pbt_mh_${inp.n || 1}`, bad_cid: "000000000000000000", mutant: "bump_same_holder_lease" }),
++        },
++      ],
++      runsPerStratum: { L0_BOUNDARY: 4, L1_SESSION: 24 },
++    },
+   ]
+   return { properties }
+ }
+diff --git a/packages/discord-context-fabric/pbt/fabric_pbt_oracle.py b/packages/discord-context-fabric/pbt/fabric_pbt_oracle.py
+index 2abb457..de742f6 100644
+--- a/packages/discord-context-fabric/pbt/fabric_pbt_oracle.py
++++ b/packages/discord-context-fabric/pbt/fabric_pbt_oracle.py
+@@ -87,6 +87,57 @@ def handle(req: dict[str, Any], tmp_root: Path) -> dict[str, Any]:
+             "new_owner_ok": bool(new_w.get("ok")),
+         }
+ 
++    if op == "lock_validation_and_ttl":
++        bad_keys = req.get("bad_keys")
++        raw_ttl = req.get("ttl_sec", 600)
++        db = tmp_root / f"lk_val_{_TRIAL_SEQ}.sqlite"
++        if mutant == "skip_bad_key_validation":
++            r_bad = {"ok": True, "acquired": []}
++        else:
++            r_bad = fc.claim_lock(channel_id="ch_pbt_lk", ticket_id="dc_lk", holder_agent="agent_pbt", lock_keys=bad_keys, db_path=db)
++        if mutant == "skip_ttl_clamp":
++            r_ttl = {"ok": True, "ttl_sec": raw_ttl}
++        else:
++            r_ttl = fc.claim_lock(channel_id="ch_pbt_lk", ticket_id="dc_lk", holder_agent="agent_pbt", lock_keys=["file:pbt_ok.py"], ttl_sec=raw_ttl, db_path=db)
++        return {
++            "ok": True,
++            "bad_rejected": (not bool(r_bad.get("ok"))) and r_bad.get("error") == "INVALID_LOCK_KEYS",
++            "ttl_ok": bool(r_ttl.get("ok")),
++            "clamped_ttl": r_ttl.get("ttl_sec"),
++        }
++
++    if op == "mount_hygiene_and_echo_strip":
++        tid = str(req.get("ticket_id") or f"dc_pbt_m_{_TRIAL_SEQ}")
++        bad_cid = str(req.get("bad_cid") or "000000000000000000")
++        echo_canary = str(req.get("echo_canary") or "ECHO_PBT_CANARY")
++        db = tmp_root / f"mh_{_TRIAL_SEQ}.sqlite"
++        r_bad = fc.mount_context(channel_id=bad_cid, ticket_id="dc_dummy", agent_id="agent_pbt", enable_tdai=False, db_path=db)
++        con_d = fc.open_db(db)
++        dummy_rows = con_d.execute("SELECT COUNT(*) FROM channels").fetchone()[0] + con_d.execute("SELECT COUNT(*) FROM ticket_capsules").fetchone()[0]
++        con_d.close()
++
++        payload = f"Real operator text for {tid}\n\n=== [CONTEXT_FABRIC_MOUNT] ===\n### PACKET\n{echo_canary}"
++        fc.ingest_event(channel_id="ch_pbt_m", channel_name="pbt-m", ticket_id=tid, author_id="op", author_name="op", content=payload, db_path=db)
++        m1 = fc.mount_context(channel_id="ch_pbt_m", ticket_id=tid, agent_id="agent_pbt", enable_tdai=False, db_path=db)
++        m2 = fc.mount_context(channel_id="ch_pbt_m", ticket_id=tid, agent_id="agent_pbt", enable_tdai=False, db_path=db)
++        v1 = int(m1.get("lease_version") or 0)
++        v2 = (v1 + 1) if mutant == "bump_same_holder_lease" else int(m2.get("lease_version") or 0)
++
++        con_e = fc.open_db(db)
++        ev_blob = "\n".join(r[0] for r in con_e.execute("SELECT content FROM channel_events").fetchall())
++        con_e.close()
++        echo_leaked = (echo_canary in ev_blob) or ("CONTEXT_FABRIC_MOUNT" in ev_blob)
++        if mutant == "leak_echo":
++            echo_leaked = True
++        return {
++            "ok": True,
++            "bad_cid_rejected": (not bool(r_bad.get("ok"))) and r_bad.get("error") == "INVALID_CHANNEL_ID",
++            "dummy_rows": int(dummy_rows),
++            "v1": v1,
++            "v2": v2,
++            "echo_leaked": bool(echo_leaked),
++        }
++
+     return {"ok": False, "error": f"unknown op: {op}"}
+ 
+ 
